@@ -23,8 +23,20 @@ const GROUP_MAPPER = "oidc-organization-group-membership-mapper";
 /** The only admin roles of the tenants service account (least privilege). */
 export const TENANTS_ADMIN_ROLES = ["manage-organizations", "manage-users", "view-users", "query-users", "view-realm"];
 
+/** Service accounts that only get tokens to call another service, each with the setting that holds its secret. */
+export const TOKEN_CLIENTS: Readonly<Record<string, string>> = { payments: "PAYMENTS_CLIENT_SECRET" };
+
+/** Every client the realm file may define: the web app, the tenants account and the token clients. */
+export const REALM_CLIENTS: readonly string[] = ["web", "tenants", ...Object.keys(TOKEN_CLIENTS)];
+
 /** Settings the realm file reads from the environment; docker-entrypoint.sh refuses to start without them. */
-export const REALM_PLACEHOLDERS = ["CHANCE_WEB_URL", "TENANTS_CLIENT_SECRET", "PLATFORM_ADMIN_USERNAME", "PLATFORM_ADMIN_PASSWORD"];
+export const REALM_PLACEHOLDERS = [
+  "CHANCE_WEB_URL",
+  "TENANTS_CLIENT_SECRET",
+  "PAYMENTS_CLIENT_SECRET",
+  "PLATFORM_ADMIN_USERNAME",
+  "PLATFORM_ADMIN_PASSWORD",
+];
 
 const PLACEHOLDER = /\$\{([A-Z][A-Z0-9_]*)\}/g;
 
@@ -47,6 +59,11 @@ function client(realm: Realm, clientId: string): Record<string, unknown> | undef
   return list(realm["clients"]).filter(isRecord).find((candidate) => candidate["clientId"] === clientId);
 }
 
+/** The user of a client's service account, if the file lists it (Keycloak creates it at import either way). */
+function serviceAccountUser(realm: Realm, clientId: string): Record<string, unknown> | undefined {
+  return list(realm["users"]).filter(isRecord).find((user) => user["serviceAccountClientId"] === clientId);
+}
+
 function checkWebClient(web: Record<string, unknown>, problems: string[]): void {
   if (web["publicClient"] !== true) problems.push("web: must be a public client (a browser cannot keep a secret)");
   if (web["standardFlowEnabled"] !== true) problems.push("web: the authorization code flow must be on");
@@ -66,9 +83,13 @@ function checkWebClient(web: Record<string, unknown>, problems: string[]): void 
   for (const scope of ["roles", ORGANIZATION_SCOPE, "basic"]) {
     if (!scopes.includes(scope)) problems.push(`web: default client scope "${scope}" is missing (the services read its claims)`);
   }
+  const requestable = [...scopes, ...strings(web["optionalClientScopes"])];
   // Any script on the web app's origin could ask for an offline token, and one outlives the logout and the session.
-  if ([...scopes, ...strings(web["optionalClientScopes"])].includes("offline_access")) {
+  if (requestable.includes("offline_access")) {
     problems.push('web: the scope "offline_access" is not allowed (an offline token outlives the logout and the SSO session)');
+  }
+  if (requestable.includes("kc-admin-api")) {
+    problems.push('web: the scope "kc-admin-api" is not allowed (a user\'s token must never be one for the Admin REST API)');
   }
   checkProtocolMappers("web", web, problems, true);
 }
@@ -82,8 +103,9 @@ function describeMapper(mapper: unknown): string {
 
 /**
  * A token mapper can write any claim into a token, a role or an organization included, so a client holds only the
- * mappers the services rely on. The web client has exactly one: the audience mapper that puts "chance" into the access
- * token (the services refuse every other token), and only that audience. The tenants client has none.
+ * mappers the services rely on. The web client and the token clients have exactly one: the audience mapper that puts
+ * "chance" into the access token (the services refuse every other token), and only that audience. The tenants client
+ * has none.
  */
 function checkProtocolMappers(name: string, owner: Record<string, unknown>, problems: string[], audienceRequired: boolean): void {
   const mappers = list(owner["protocolMappers"]);
@@ -163,13 +185,20 @@ function checkOrganizationScope(realm: Realm, problems: string[]): void {
   }
 }
 
-function checkTenantsClient(tenants: Record<string, unknown>, realm: Realm, problems: string[]): void {
-  if (tenants["publicClient"] !== false) problems.push("tenants: must be a confidential client");
-  if (tenants["serviceAccountsEnabled"] !== true) problems.push("tenants: the service account must be on");
+/** What every service account shares: a confidential client with its own secret, client credentials and nothing else. */
+function checkServiceAccount(name: string, secretSetting: string, account: Record<string, unknown>, problems: string[]): void {
+  if (account["publicClient"] !== false) problems.push(`${name}: must be a confidential client`);
+  if (account["clientAuthenticatorType"] !== "client-secret") problems.push(`${name}: the client must log in with its secret`);
+  if (account["serviceAccountsEnabled"] !== true) problems.push(`${name}: the service account must be on`);
   for (const flow of ["standardFlowEnabled", "implicitFlowEnabled", "directAccessGrantsEnabled"]) {
-    if (tenants[flow] !== false) problems.push(`tenants: ${flow} must be off (a service account logs in with client credentials only)`);
+    if (account[flow] !== false) problems.push(`${name}: ${flow} must be off (a service account logs in with client credentials only)`);
   }
-  if (!isPlaceholder(tenants["secret"])) problems.push("tenants: the client secret must be a ${...} placeholder");
+  // Its own placeholder: two clients with one secret could not be told apart, nor one of them be rotated.
+  if (account["secret"] !== `\${${secretSetting}}`) problems.push(`${name}: the client secret must be the placeholder \${${secretSetting}}`);
+}
+
+function checkTenantsClient(tenants: Record<string, unknown>, realm: Realm, problems: string[]): void {
+  checkServiceAccount("tenants", "TENANTS_CLIENT_SECRET", tenants, problems);
   // Since Keycloak 26.8 the Admin REST API accepts only tokens with this scope (and its audience): 401 otherwise.
   const scopes = strings(tenants["defaultClientScopes"]);
   if (!scopes.includes("kc-admin-api")) problems.push('tenants: default client scope "kc-admin-api" is missing (the Admin REST API answers 401 without it)');
@@ -177,9 +206,7 @@ function checkTenantsClient(tenants: Record<string, unknown>, realm: Realm, prob
     problems.push("tenants: default client scopes are only basic, roles and kc-admin-api (no profile data in a service token)");
   }
   checkProtocolMappers("tenants", tenants, problems, false);
-  const account = list(realm["users"])
-    .filter(isRecord)
-    .find((user) => user["serviceAccountClientId"] === "tenants");
+  const account = serviceAccountUser(realm, "tenants");
   const clientRoles = account && isRecord(account["clientRoles"]) ? account["clientRoles"] : {};
   const adminRoles = strings(clientRoles["realm-management"]).sort();
   if (adminRoles.join(",") !== [...TENANTS_ADMIN_ROLES].sort().join(",")) {
@@ -187,6 +214,27 @@ function checkTenantsClient(tenants: Record<string, unknown>, realm: Realm, prob
   }
   if (account && (strings(account["realmRoles"]).length > 0 || Object.keys(clientRoles).some((key) => key !== "realm-management"))) {
     problems.push("tenants: the service account may hold no other roles");
+  }
+}
+
+/**
+ * A service account that only gets tokens and sends them to another service (payments calls trading). It holds no
+ * role of any kind and no admin scope, so the Admin REST API refuses its token, and carries no profile data.
+ */
+function checkTokenClient(name: string, secretSetting: string, account: Record<string, unknown>, realm: Realm, problems: string[]): void {
+  checkServiceAccount(name, secretSetting, account, problems);
+  const defaults = strings(account["defaultClientScopes"]).sort();
+  const optional = list(account["optionalClientScopes"]);
+  if (defaults.join(",") !== "basic,roles") problems.push(`${name}: default client scopes are exactly basic and roles (has: ${defaults.join(", ") || "none"})`);
+  if (optional.length > 0) problems.push(`${name}: no optional client scopes (a service token carries no profile data)`);
+  if ([...defaults, ...optional].includes("kc-admin-api")) {
+    problems.push(`${name}: "kc-admin-api" is not allowed (its token must never be one for the Admin REST API)`);
+  }
+  checkProtocolMappers(name, account, problems, true);
+  const user = serviceAccountUser(realm, name);
+  const clientRoles = user && isRecord(user["clientRoles"]) ? Object.values(user["clientRoles"]) : [];
+  if (user && (list(user["realmRoles"]).length > 0 || clientRoles.some((roles) => list(roles).length > 0))) {
+    problems.push(`${name}: the service account holds no realm role and no admin role`);
   }
 }
 
@@ -233,7 +281,16 @@ export function checkRealm(realm: Realm): string[] {
   const tenants = client(realm, "tenants");
   if (tenants) checkTenantsClient(tenants, realm, problems);
   else problems.push('client "tenants" is missing');
+  for (const [name, secretSetting] of Object.entries(TOKEN_CLIENTS)) {
+    const account = client(realm, name);
+    if (account) checkTokenClient(name, secretSetting, account, realm, problems);
+    else problems.push(`client "${name}" is missing`);
+  }
   for (const other of list(realm["clients"]).filter(isRecord)) {
+    // A client nobody checks here could hold any flow, scope or mapper.
+    if (!REALM_CLIENTS.includes(String(other["clientId"]))) {
+      problems.push(`client ${String(other["clientId"])}: not an allowed client (allowed: ${REALM_CLIENTS.join(", ")})`);
+    }
     if (typeof other["secret"] === "string" && !isPlaceholder(other["secret"])) {
       problems.push(`client ${String(other["clientId"])}: the secret must be a placeholder`);
     }

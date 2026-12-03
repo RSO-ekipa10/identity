@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { REALM_PLACEHOLDERS, checkRealm, placeholdersIn } from "../src/realm-check.js";
+import { REALM_PLACEHOLDERS, TOKEN_CLIENTS, checkRealm, placeholdersIn } from "../src/realm-check.js";
 import type { Realm } from "../src/realm-check.js";
 
 const read = (file: string): string => readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
@@ -104,9 +104,17 @@ describe("the checks catch a weakened realm", () => {
     ["no audience", (r) => (clientOf(r, "web")["protocolMappers"] = []), /audience mapper/],
     ["offline tokens for the web client", (r) => clientOf(r, "web")["optionalClientScopes"].push("offline_access"), /"offline_access" is not allowed/],
     ["offline tokens by default for the web client", (r) => clientOf(r, "web")["defaultClientScopes"].push("offline_access"), /"offline_access" is not allowed/],
+    ["the admin API scope on the web client", (r) => clientOf(r, "web")["optionalClientScopes"].push("kc-admin-api"), /web: the scope "kc-admin-api" is not allowed/],
+    [
+      "a client nobody listed",
+      (r) => r["clients"].push({ clientId: "extra", publicClient: false, secret: "${TENANTS_CLIENT_SECRET}" }),
+      /client extra: not an allowed client \(allowed: web, tenants, payments\)/,
+    ],
     ["no admin API scope for the service account", (r) => (clientOf(r, "tenants")["defaultClientScopes"] = ["basic", "roles"]), /kc-admin-api" is missing/],
     ["profile data in the service token", (r) => clientOf(r, "tenants")["defaultClientScopes"].push("profile"), /only basic, roles and kc-admin-api/],
     ["a literal client secret", (r) => (clientOf(r, "tenants")["secret"] = "hunter2hunter2"), /placeholder/],
+    ["the payments secret on tenants", (r) => (clientOf(r, "tenants")["secret"] = "${PAYMENTS_CLIENT_SECRET}"), /tenants: the client secret must be the placeholder/],
+    ["a signed-JWT login for tenants", (r) => (clientOf(r, "tenants")["clientAuthenticatorType"] = "client-jwt"), /tenants: the client must log in with its secret/],
     ["a public tenants client", (r) => (clientOf(r, "tenants")["publicClient"] = true), /confidential/],
     ["a browser login for the service account", (r) => (clientOf(r, "tenants")["standardFlowEnabled"] = true), /standardFlowEnabled must be off/],
     ["too many admin roles", (r) => tenantsAccount(r)["clientRoles"]["realm-management"].push("realm-admin"), /must hold exactly/],
@@ -141,6 +149,22 @@ describe("the checks catch a weakened realm", () => {
       (r) => (clientOf(r, "web")["protocolMappers"][0]["config"]["access.token.claim"] = "false"),
       /web: an audience mapper must put "chance" into the access token/,
     ],
+    ["the tenants secret on payments", (r) => (clientOf(r, "payments")["secret"] = "${TENANTS_CLIENT_SECRET}"), /payments: the client secret must be the placeholder/],
+    [
+      "an admin role on the payments account",
+      (r) => r["users"].push({ username: "service-account-payments", serviceAccountClientId: "payments", clientRoles: { "realm-management": ["view-users"] } }),
+      /payments: the service account holds no realm role and no admin role/,
+    ],
+    [
+      "a realm role on the payments account",
+      (r) => r["users"].push({ username: "service-account-payments", serviceAccountClientId: "payments", realmRoles: ["trader"] }),
+      /payments: the service account holds no realm role and no admin role/,
+    ],
+    [
+      "a client audience next to chance on payments",
+      (r) => (clientOf(r, "payments")["protocolMappers"][0]["config"]["included.client.audience"] = "realm-management"),
+      /payments: the audience mapper names only the custom audience "chance"/,
+    ],
     ["a literal password", (r) => (r["users"][1]["credentials"][0]["value"] = "Secret-password-1"), /credential value/],
     ["a permanent imported password", (r) => (r["users"][1]["credentials"][0]["temporary"] = false), /temporary/],
     ["no forced password change", (r) => delete r["users"][1]["requiredActions"], /UPDATE_PASSWORD/],
@@ -152,6 +176,48 @@ describe("the checks catch a weakened realm", () => {
   it.each(cases)("%s", (_name, change, expected) => {
     const problems = mutated(change);
     expect(problems.some((problem) => expected.test(problem)), problems.join("\n")).toBe(true);
+  });
+});
+
+describe("the service accounts that only get tokens", () => {
+  const accounts = Object.entries(TOKEN_CLIENTS);
+  // Each must hold for every such account, not just the first one written.
+  const mutations: [string, (c: Json) => void, RegExp][] = [
+    ["a public client", (c) => (c["publicClient"] = true), /must be a confidential client/],
+    ["a signed-JWT login", (c) => (c["clientAuthenticatorType"] = "client-jwt"), /must log in with its secret/],
+    ["no service account", (c) => (c["serviceAccountsEnabled"] = false), /the service account must be on/],
+    ["a browser login", (c) => (c["standardFlowEnabled"] = true), /standardFlowEnabled must be off/],
+    ["the implicit flow", (c) => (c["implicitFlowEnabled"] = true), /implicitFlowEnabled must be off/],
+    ["password grants", (c) => (c["directAccessGrantsEnabled"] = true), /directAccessGrantsEnabled must be off/],
+    ["a literal secret", (c) => (c["secret"] = "hunter2hunter2"), /the client secret must be the placeholder/],
+    ["the admin API scope", (c) => c["defaultClientScopes"].push("kc-admin-api"), /"kc-admin-api" is not allowed/],
+    ["the admin API scope as an optional one", (c) => (c["optionalClientScopes"] = ["kc-admin-api"]), /"kc-admin-api" is not allowed/],
+    ["profile data", (c) => c["defaultClientScopes"].push("profile"), /default client scopes are exactly basic and roles/],
+    ["no roles scope", (c) => (c["defaultClientScopes"] = ["basic"]), /default client scopes are exactly basic and roles/],
+    ["an optional scope", (c) => (c["optionalClientScopes"] = ["email"]), /no optional client scopes/],
+    ["no audience", (c) => (c["protocolMappers"] = []), /an audience mapper must put "chance"/],
+    ["another audience", (c) => (c["protocolMappers"][0]["config"]["included.custom.audience"] = "other"), /an audience mapper must put "chance"/],
+    ["an audience left out of the access token", (c) => (c["protocolMappers"][0]["config"]["access.token.claim"] = "false"), /an audience mapper must put "chance"/],
+    ["a second audience mapper", (c) => c["protocolMappers"].push(audienceMapper("realm-management")), /exactly one audience mapper is allowed \(has: 2\)/],
+    ["a hardcoded platform-admin role", (c) => c["protocolMappers"].push(hardcodedRole("platform-admin")), /the protocol mapper "hardcoded platform-admin"/],
+    ["a hardcoded organization claim", (c) => c["protocolMappers"].push(hardcodedOrganization()), /the protocol mapper "hardcoded organization"/],
+  ];
+
+  it("exist, each with a secret placeholder of its own", () => {
+    for (const [id, setting] of accounts) expect(clientOf(realm(), id)?.["secret"], id).toBe(`\${${setting}}`);
+    expect(new Set(accounts.map(([, setting]) => setting)).size).toBe(accounts.length);
+  });
+
+  it.each(accounts.flatMap(([id]) => mutations.map(([name, change, expected]) => [id, name, change, expected] as const)))(
+    "%s: %s",
+    (id, _name, change, expected) => {
+      const problems = mutated((r) => change(clientOf(r, id)));
+      expect(problems.some((problem) => problem.startsWith(`${id}: `) && expected.test(problem)), problems.join("\n")).toBe(true);
+    },
+  );
+
+  it.each(accounts.map(([id]) => id))("%s is missing", (id) => {
+    expect(mutated((r) => (r["clients"] = r["clients"].filter((c: Json) => c["clientId"] !== id)))).toContain(`client "${id}" is missing`);
   });
 });
 
