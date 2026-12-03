@@ -54,7 +54,12 @@ this Keycloak without further settings.
 npm run lint
 npm run typecheck
 npm test                         # static checks of the realm, the entrypoint and the Dockerfile
+npm run test:integration         # builds the image and checks the realm on a real Keycloak (needs Docker)
 ```
+
+The integration tests start `compose.yaml` and check what the services rely on: the issuer and its signing keys,
+health on the management port only, the filled-in placeholders, what the `tenants` service account may and may not
+do, and the organization in a member's access token.
 
 ## Known limitations
 
