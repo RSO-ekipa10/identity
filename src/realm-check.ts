@@ -1,0 +1,243 @@
+// Static checks of the realm file, run by the unit tests on every pull request. The security settings and the token
+// contract the services rely on (the organization claim with the member's role group, platform-admin, audience
+// "chance") must not change by accident, and no secret may be written into the file.
+
+export type Realm = Record<string, unknown>;
+
+/** The realm role the services check (plan section 3). The tenant role is a group of the organization (token contract v2). */
+export const REALM_ROLES = ["platform-admin"] as const;
+
+/** Audience of every token for our API; the services refuse other tokens. */
+export const API_AUDIENCE = "chance";
+
+/**
+ * The client scope that puts the organization and the member's groups into a token, requested as
+ * "chance-organization:<alias>". The built-in "organization" scope cannot get the group mapper through the realm file
+ * (an import creates a scope by name, and the built-in one exists already), so this scope holds both mappers and the
+ * web client uses it instead.
+ */
+export const ORGANIZATION_SCOPE = "chance-organization";
+const MEMBERSHIP_MAPPER = "oidc-organization-membership-mapper";
+const GROUP_MAPPER = "oidc-organization-group-membership-mapper";
+
+/** The only admin roles of the tenants service account (least privilege). */
+export const TENANTS_ADMIN_ROLES = ["manage-organizations", "manage-users", "view-users", "query-users", "view-realm"];
+
+/** Settings the realm file reads from the environment; docker-entrypoint.sh refuses to start without them. */
+export const REALM_PLACEHOLDERS = ["CHANCE_WEB_URL", "TENANTS_CLIENT_SECRET", "PLATFORM_ADMIN_USERNAME", "PLATFORM_ADMIN_PASSWORD"];
+
+const PLACEHOLDER = /\$\{([A-Z][A-Z0-9_]*)\}/g;
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const list = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
+
+const strings = (value: unknown): string[] => list(value).filter((item): item is string => typeof item === "string");
+
+/** Every environment variable named by a ${NAME} placeholder anywhere in the file, sorted. */
+export function placeholdersIn(realm: Realm): string[] {
+  const names = [...JSON.stringify(realm).matchAll(PLACEHOLDER)].map((match) => match[1] ?? "");
+  return [...new Set(names)].sort();
+}
+
+const isPlaceholder = (value: unknown): boolean => typeof value === "string" && /^\$\{[A-Z][A-Z0-9_]*\}$/.test(value);
+
+function client(realm: Realm, clientId: string): Record<string, unknown> | undefined {
+  return list(realm["clients"]).filter(isRecord).find((candidate) => candidate["clientId"] === clientId);
+}
+
+function checkWebClient(web: Record<string, unknown>, problems: string[]): void {
+  if (web["publicClient"] !== true) problems.push("web: must be a public client (a browser cannot keep a secret)");
+  if (web["standardFlowEnabled"] !== true) problems.push("web: the authorization code flow must be on");
+  if (web["implicitFlowEnabled"] !== false) problems.push("web: the implicit flow must be off");
+  if (web["directAccessGrantsEnabled"] !== false) problems.push("web: password grants must be off");
+  const attributes = isRecord(web["attributes"]) ? web["attributes"] : {};
+  if (attributes["pkce.code.challenge.method"] !== "S256") problems.push("web: PKCE with S256 is required");
+  const redirects = strings(web["redirectUris"]);
+  if (redirects.length === 0 || redirects.some((uri) => !uri.startsWith("${CHANCE_WEB_URL}/"))) {
+    problems.push("web: every redirect URI must start with ${CHANCE_WEB_URL}/ (no wildcards for other hosts)");
+  }
+  const origins = strings(web["webOrigins"]);
+  if (origins.length === 0 || origins.some((origin) => origin !== "${CHANCE_WEB_URL}")) {
+    problems.push("web: the only web origin is ${CHANCE_WEB_URL}");
+  }
+  const scopes = strings(web["defaultClientScopes"]);
+  for (const scope of ["roles", ORGANIZATION_SCOPE, "basic"]) {
+    if (!scopes.includes(scope)) problems.push(`web: default client scope "${scope}" is missing (the services read its claims)`);
+  }
+  checkProtocolMappers("web", web, problems, true);
+}
+
+const AUDIENCE_MAPPER = "oidc-audience-mapper";
+
+/** A protocol mapper as a problem message names it: its name and type, never its settings. */
+function describeMapper(mapper: unknown): string {
+  return isRecord(mapper) ? `"${String(mapper["name"])}" (${String(mapper["protocolMapper"])})` : "that is not an object";
+}
+
+/**
+ * A token mapper can write any claim into a token, a role or an organization included, so a client holds only the
+ * mappers the services rely on. The web client has exactly one: the audience mapper that puts "chance" into the access
+ * token (the services refuse every other token), and only that audience. The tenants client has none.
+ */
+function checkProtocolMappers(name: string, owner: Record<string, unknown>, problems: string[], audienceRequired: boolean): void {
+  const mappers = list(owner["protocolMappers"]);
+  if (!audienceRequired) {
+    if (mappers.length > 0) {
+      problems.push(`${name}: no protocol mappers are allowed (has: ${mappers.map(describeMapper).join(", ")}); its token claims come from its scopes`);
+    }
+    return;
+  }
+  const isAudience = (mapper: unknown): mapper is Record<string, unknown> => isRecord(mapper) && mapper["protocolMapper"] === AUDIENCE_MAPPER;
+  for (const other of mappers.filter((mapper) => !isAudience(mapper))) {
+    problems.push(`${name}: the protocol mapper ${describeMapper(other)} is not allowed (the only one is the audience mapper for "${API_AUDIENCE}")`);
+  }
+  const audiences = mappers.filter(isAudience);
+  if (audiences.length > 1) problems.push(`${name}: exactly one audience mapper is allowed (has: ${audiences.length})`);
+  const first = audiences[0];
+  const config = first && isRecord(first["config"]) ? first["config"] : {};
+  if (config["included.custom.audience"] !== API_AUDIENCE || config["access.token.claim"] !== "true") {
+    problems.push(`${name}: an audience mapper must put "${API_AUDIENCE}" into the access token`);
+  }
+  if (config["included.client.audience"] !== undefined && config["included.client.audience"] !== "") {
+    problems.push(`${name}: the audience mapper names only the custom audience "${API_AUDIENCE}", no client audience`);
+  }
+}
+
+/**
+ * The realm's own client scopes: exactly one, the organization scope, with the membership mapper (claim
+ * "organization", access and ID token) and the group mapper next to it (access and ID token, group role mappings off).
+ * Roles on an organization group are copied into "realm_access" for every organization of the user, which would leak a
+ * role of one organization into another, so the group mapper never adds them.
+ */
+function checkOrganizationScope(realm: Realm, problems: string[]): void {
+  const attributes = isRecord(realm["attributes"]) ? realm["attributes"] : {};
+  if (attributes["CreateDefaultClientScopes"] !== "true") {
+    problems.push('the realm attribute CreateDefaultClientScopes must be "true" (an import with its own client scopes creates none of the built-in ones otherwise)');
+  }
+  const scopes = list(realm["clientScopes"]).filter(isRecord);
+  for (const other of scopes.filter((scope) => scope["name"] !== ORGANIZATION_SCOPE)) {
+    problems.push(`client scope ${String(other["name"])}: not allowed (the realm file defines only "${ORGANIZATION_SCOPE}"; the built-in ones come from CreateDefaultClientScopes)`);
+  }
+  const scope = scopes.find((candidate) => candidate["name"] === ORGANIZATION_SCOPE);
+  if (!scope) {
+    problems.push(`client scope "${ORGANIZATION_SCOPE}" is missing (it puts the organization and the member's group into the token)`);
+    return;
+  }
+  const where = `client scope ${ORGANIZATION_SCOPE}`;
+  const mappers = list(scope["protocolMappers"]).filter(isRecord);
+  const ofType = (type: string) => mappers.filter((mapper) => mapper["protocolMapper"] === type);
+  const configOf = (type: string): Record<string, unknown> => {
+    const config = ofType(type)[0]?.["config"];
+    return isRecord(config) ? config : {};
+  };
+  for (const other of mappers.filter((mapper) => ![MEMBERSHIP_MAPPER, GROUP_MAPPER].includes(String(mapper["protocolMapper"])))) {
+    problems.push(`${where}: the protocol mapper ${describeMapper(other)} is not allowed (only the organization membership and group membership mappers)`);
+  }
+  const labels: [string, string][] = [
+    [MEMBERSHIP_MAPPER, "organization membership"],
+    [GROUP_MAPPER, "organization group membership"],
+  ];
+  for (const [type, label] of labels) {
+    if (ofType(type).length !== 1) problems.push(`${where}: exactly one ${label} mapper is required (has: ${ofType(type).length})`);
+    const config = configOf(type);
+    if (config["access.token.claim"] !== "true" || config["id.token.claim"] !== "true") {
+      problems.push(`${where}: the ${label} mapper must write into the access token and the ID token`);
+    }
+  }
+  const membership = configOf(MEMBERSHIP_MAPPER);
+  if (membership["claim.name"] !== "organization") problems.push(`${where}: the membership mapper must write the claim "organization"`);
+  if (membership["addOrganizationId"] === "true" || membership["addOrganizationAttributes"] === "true") {
+    problems.push(`${where}: the membership mapper adds neither the organization id nor its attributes (the services read the alias and the groups)`);
+  }
+  if (configOf(GROUP_MAPPER)["addGroupRoleMappings"] === "true") {
+    problems.push(`${where}: group role mappings must be off (Keycloak copies them into "realm_access" for every organization of the user)`);
+  }
+  if (!strings(client(realm, "web")?.["defaultClientScopes"]).includes(ORGANIZATION_SCOPE)) {
+    problems.push(`web: "${ORGANIZATION_SCOPE}" must be one of its default client scopes (a request for ${ORGANIZATION_SCOPE}:<alias> finds it there)`);
+  }
+}
+
+function checkTenantsClient(tenants: Record<string, unknown>, realm: Realm, problems: string[]): void {
+  if (tenants["publicClient"] !== false) problems.push("tenants: must be a confidential client");
+  if (tenants["serviceAccountsEnabled"] !== true) problems.push("tenants: the service account must be on");
+  for (const flow of ["standardFlowEnabled", "implicitFlowEnabled", "directAccessGrantsEnabled"]) {
+    if (tenants[flow] !== false) problems.push(`tenants: ${flow} must be off (a service account logs in with client credentials only)`);
+  }
+  if (!isPlaceholder(tenants["secret"])) problems.push("tenants: the client secret must be a ${...} placeholder");
+  // Since Keycloak 26.8 the Admin REST API accepts only tokens with this scope (and its audience): 401 otherwise.
+  const scopes = strings(tenants["defaultClientScopes"]);
+  if (!scopes.includes("kc-admin-api")) problems.push('tenants: default client scope "kc-admin-api" is missing (the Admin REST API answers 401 without it)');
+  if (scopes.some((scope) => !["basic", "roles", "kc-admin-api"].includes(scope))) {
+    problems.push("tenants: default client scopes are only basic, roles and kc-admin-api (no profile data in a service token)");
+  }
+  checkProtocolMappers("tenants", tenants, problems, false);
+  const account = list(realm["users"])
+    .filter(isRecord)
+    .find((user) => user["serviceAccountClientId"] === "tenants");
+  const clientRoles = account && isRecord(account["clientRoles"]) ? account["clientRoles"] : {};
+  const adminRoles = strings(clientRoles["realm-management"]).sort();
+  if (adminRoles.join(",") !== [...TENANTS_ADMIN_ROLES].sort().join(",")) {
+    problems.push(`tenants: the service account must hold exactly ${TENANTS_ADMIN_ROLES.join(", ")} (has: ${adminRoles.join(", ") || "none"})`);
+  }
+  if (account && (strings(account["realmRoles"]).length > 0 || Object.keys(clientRoles).some((key) => key !== "realm-management"))) {
+    problems.push("tenants: the service account may hold no other roles");
+  }
+}
+
+function checkUsers(realm: Realm, problems: string[]): void {
+  for (const user of list(realm["users"]).filter(isRecord)) {
+    const name = String(user["username"]);
+    for (const credential of list(user["credentials"]).filter(isRecord)) {
+      if (!isPlaceholder(credential["value"])) problems.push(`user ${name}: a credential value must be a placeholder`);
+      if (credential["temporary"] !== true) problems.push(`user ${name}: an imported password must be temporary`);
+    }
+    // An import does not turn "temporary" into the required action (seen with Keycloak 26.8): it has to be explicit.
+    if (list(user["credentials"]).length > 0 && !strings(user["requiredActions"]).includes("UPDATE_PASSWORD")) {
+      problems.push(`user ${name}: an imported password needs the required action UPDATE_PASSWORD`);
+    }
+  }
+  const platformAdmins = list(realm["users"])
+    .filter(isRecord)
+    .filter((user) => strings(user["realmRoles"]).includes("platform-admin"));
+  if (platformAdmins.length !== 1) problems.push("exactly one platform admin is created with the realm");
+}
+
+/** Returns every problem of the realm file; an empty list means it passes. */
+export function checkRealm(realm: Realm): string[] {
+  const problems: string[] = [];
+  if (realm["realm"] !== "chance") problems.push('the realm must be called "chance"');
+  if (realm["enabled"] !== true) problems.push("the realm must be enabled");
+  if (realm["organizationsEnabled"] !== true) problems.push("organizations must be on (the tenant is an organization, ADR-033)");
+  if (realm["sslRequired"] !== "external" && realm["sslRequired"] !== "all") problems.push("sslRequired must be external or all");
+  if (realm["bruteForceProtected"] !== true) problems.push("brute-force protection must be on");
+  const policy = realm["passwordPolicy"];
+  if (typeof policy !== "string" || !/length\((1[2-9]|[2-9]\d)\)/.test(policy)) {
+    problems.push("the password policy must require at least 12 characters");
+  }
+  const lifespan = realm["accessTokenLifespan"];
+  if (typeof lifespan !== "number" || lifespan > 900) problems.push("access tokens must live at most 15 minutes");
+
+  const roles = isRecord(realm["roles"]) ? list(realm["roles"]["realm"]).filter(isRecord).map((role) => role["name"]) : [];
+  for (const role of REALM_ROLES) if (!roles.includes(role)) problems.push(`realm role "${role}" is missing`);
+  checkOrganizationScope(realm, problems);
+
+  const web = client(realm, "web");
+  if (web) checkWebClient(web, problems);
+  else problems.push('client "web" is missing');
+  const tenants = client(realm, "tenants");
+  if (tenants) checkTenantsClient(tenants, realm, problems);
+  else problems.push('client "tenants" is missing');
+  for (const other of list(realm["clients"]).filter(isRecord)) {
+    if (typeof other["secret"] === "string" && !isPlaceholder(other["secret"])) {
+      problems.push(`client ${String(other["clientId"])}: the secret must be a placeholder`);
+    }
+  }
+  checkUsers(realm, problems);
+
+  const used = placeholdersIn(realm);
+  for (const name of used) if (!REALM_PLACEHOLDERS.includes(name)) problems.push(`placeholder ${name} is not in REALM_PLACEHOLDERS`);
+  for (const name of REALM_PLACEHOLDERS) if (!used.includes(name)) problems.push(`REALM_PLACEHOLDERS lists ${name}, which the realm does not use`);
+  return problems;
+}
