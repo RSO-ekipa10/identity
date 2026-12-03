@@ -1,0 +1,64 @@
+# identity
+
+The identity provider of **Chance**: Keycloak 26 with the realm `chance`. Users log in here, and every service
+checks the tokens it issues.
+
+## What this repository holds
+
+| Path | What |
+|---|---|
+| [`realm/chance-realm.json`](realm/chance-realm.json) | The realm, imported on the first start; secrets are `${...}` placeholders filled from the environment |
+| [`Dockerfile`](Dockerfile) | Optimized Keycloak image (build options baked in at build time) with the realm file |
+| [`docker-entrypoint.sh`](docker-entrypoint.sh) | Refuses to start while a setting is missing, so no placeholder can stay in the realm |
+| [`src/realm-check.ts`](src/realm-check.ts) | Static checks of the realm file, run by the unit tests |
+| [`helm/`](helm/) | Chart with dev and prod values and a `helm test` smoke test |
+
+## The realm
+
+| Item | Setting |
+|---|---|
+| Organizations | On: one organization per tenant, its alias is the tenant id; a user may be a member of several |
+| Client `tenants` | Confidential service account of the tenants service, client credentials only; admin roles `manage-organizations`, `manage-users`, `view-users`, `query-users`, `view-realm`; scopes `basic`, `roles` and `kc-admin-api` (since Keycloak 26.8 the Admin REST API answers 401 to a token without it) |
+| Security | TLS required for external requests, brute-force protection, passwords of at least 12 characters, access tokens valid for 5 minutes, refresh tokens used once |
+
+## Configuration
+
+The image does not start without these settings (`docker-entrypoint.sh`). In Kubernetes the non-secret ones come from
+the chart's ConfigMap and the secret ones from the Secret `identity-env` (organization secret `IDENTITY_ENV`).
+
+| Variable | Secret | Meaning |
+|---|---|---|
+| `KC_DB_URL` | no | JDBC URL of Keycloak's own database, e.g. `jdbc:postgresql://postgres:5432/keycloak` |
+| `KC_DB_USERNAME`, `KC_DB_PASSWORD` | **yes** | Its login |
+| `KC_HOSTNAME` | no | Public address as the browser sees it; also the issuer of every token |
+| `KC_BOOTSTRAP_ADMIN_USERNAME`, `KC_BOOTSTRAP_ADMIN_PASSWORD` | **yes** | Temporary admin of the master realm, used only when the master realm is created |
+| `CHANCE_WEB_URL` | no | Where the web app runs (redirect URIs and web origin of the client `web`) |
+| `TENANTS_CLIENT_SECRET` | **yes** | Secret of the client `tenants` (the same value as the tenants service's `KEYCLOAK_CLIENT_SECRET`) |
+| `PLATFORM_ADMIN_USERNAME` | no | User name of the first platform admin |
+| `PLATFORM_ADMIN_PASSWORD` | **yes** | Its temporary password; the first login asks for a new one |
+
+## Tests
+
+```bash
+npm run lint
+npm run typecheck
+npm test                         # static checks of the realm, the entrypoint and the Dockerfile
+```
+
+## Known limitations
+
+- `manage-users` lets the `tenants` account give any user any realm role, `platform-admin` included (Keycloak's own
+  admin roles excepted). Fine-grained admin permissions (version 2) could narrow it to `trader` and `tenant-admin`;
+  until then the tenants service is the only holder of that secret, and it only ever sets those two.
+- One replica only (local cache). A second one needs the distributed cache and a load-balancer-friendly setup.
+
+## Delivery
+
+The organization's shared workflow runs the checks on every pull request and, on `main`, builds the image once and
+pushes it to Docker Hub; see [`.github/workflows/ci-cd.yml`](.github/workflows/ci-cd.yml). The Helm deploy with its
+smoke test (Keycloak ready, the realm imported) and the rollback on failure is switched off for now (`deploy: false`).
+
+## Implementation notes
+
+- `oidc-audience-mapper` can add an audience in two ways (`included.custom.audience` and `included.client.audience`):
+  the realm check requires the first and rejects the second.
