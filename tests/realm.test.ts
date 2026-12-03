@@ -104,6 +104,12 @@ describe("the checks catch a weakened realm", () => {
     ["no audience", (r) => (clientOf(r, "web")["protocolMappers"] = []), /audience mapper/],
     ["offline tokens for the web client", (r) => clientOf(r, "web")["optionalClientScopes"].push("offline_access"), /"offline_access" is not allowed/],
     ["offline tokens by default for the web client", (r) => clientOf(r, "web")["defaultClientScopes"].push("offline_access"), /"offline_access" is not allowed/],
+    ["the admin API scope on the web client", (r) => clientOf(r, "web")["optionalClientScopes"].push("kc-admin-api"), /web: the scope "kc-admin-api" is not allowed/],
+    [
+      "a client nobody listed",
+      (r) => r["clients"].push({ clientId: "extra", publicClient: false, secret: "${TENANTS_CLIENT_SECRET}" }),
+      /client extra: not an allowed client \(allowed: web, tenants, payments\)/,
+    ],
     ["no admin API scope for the service account", (r) => (clientOf(r, "tenants")["defaultClientScopes"] = ["basic", "roles"]), /kc-admin-api" is missing/],
     ["profile data in the service token", (r) => clientOf(r, "tenants")["defaultClientScopes"].push("profile"), /only basic, roles and kc-admin-api/],
     ["a literal client secret", (r) => (clientOf(r, "tenants")["secret"] = "hunter2hunter2"), /placeholder/],

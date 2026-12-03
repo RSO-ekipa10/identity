@@ -26,6 +26,9 @@ export const TENANTS_ADMIN_ROLES = ["manage-organizations", "manage-users", "vie
 /** Service accounts that only get tokens to call another service, each with the setting that holds its secret. */
 export const TOKEN_CLIENTS: Readonly<Record<string, string>> = { payments: "PAYMENTS_CLIENT_SECRET" };
 
+/** Every client the realm file may define: the web app, the tenants account and the token clients. */
+export const REALM_CLIENTS: readonly string[] = ["web", "tenants", ...Object.keys(TOKEN_CLIENTS)];
+
 /** Settings the realm file reads from the environment; docker-entrypoint.sh refuses to start without them. */
 export const REALM_PLACEHOLDERS = [
   "CHANCE_WEB_URL",
@@ -80,9 +83,13 @@ function checkWebClient(web: Record<string, unknown>, problems: string[]): void 
   for (const scope of ["roles", ORGANIZATION_SCOPE, "basic"]) {
     if (!scopes.includes(scope)) problems.push(`web: default client scope "${scope}" is missing (the services read its claims)`);
   }
+  const requestable = [...scopes, ...strings(web["optionalClientScopes"])];
   // Any script on the web app's origin could ask for an offline token, and one outlives the logout and the session.
-  if ([...scopes, ...strings(web["optionalClientScopes"])].includes("offline_access")) {
+  if (requestable.includes("offline_access")) {
     problems.push('web: the scope "offline_access" is not allowed (an offline token outlives the logout and the SSO session)');
+  }
+  if (requestable.includes("kc-admin-api")) {
+    problems.push('web: the scope "kc-admin-api" is not allowed (a user\'s token must never be one for the Admin REST API)');
   }
   checkProtocolMappers("web", web, problems, true);
 }
@@ -280,6 +287,10 @@ export function checkRealm(realm: Realm): string[] {
     else problems.push(`client "${name}" is missing`);
   }
   for (const other of list(realm["clients"]).filter(isRecord)) {
+    // A client nobody checks here could hold any flow, scope or mapper.
+    if (!REALM_CLIENTS.includes(String(other["clientId"]))) {
+      problems.push(`client ${String(other["clientId"])}: not an allowed client (allowed: ${REALM_CLIENTS.join(", ")})`);
+    }
     if (typeof other["secret"] === "string" && !isPlaceholder(other["secret"])) {
       problems.push(`client ${String(other["clientId"])}: the secret must be a placeholder`);
     }

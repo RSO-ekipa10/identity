@@ -18,10 +18,12 @@ checks the tokens it issues.
 | Item | Setting |
 |---|---|
 | Organizations | On: one organization per tenant, its alias is the tenant id; a user may be a member of several |
-| Client `web` | Public client of the web app: authorization code flow with PKCE (S256) only, redirects and origin only at `CHANCE_WEB_URL`, the audience `chance` in the access token, no offline tokens (they would outlive the logout) |
+| Client `web` | Public client of the web app: authorization code flow with PKCE (S256) only, redirects and origin only at `CHANCE_WEB_URL`, the audience `chance` in the access token, no offline tokens (they would outlive the logout) and no `kc-admin-api` scope |
 | Client `tenants` | Confidential service account of the tenants service, client credentials only; admin roles `manage-organizations`, `manage-users`, `view-users`, `query-users`, `view-realm`; scopes `basic`, `roles` and `kc-admin-api` (since Keycloak 26.8 the Admin REST API answers 401 to a token without it) |
 | Client `payments` | Confidential service account of the payments service, client credentials only, for its calls to trading. **No** admin role of any kind and no `kc-admin-api` scope, so the Admin REST API refuses its token; scopes `basic` and `roles` only; an audience mapper puts `chance` into its access token, which is why the other services accept it |
 | Security | TLS required for external requests, brute-force protection, passwords of at least 12 characters, access tokens valid for 5 minutes, refresh tokens used once |
+
+The realm check accepts no client beyond these three: one nobody reviewed could hold any flow, scope or mapper.
 
 ## Configuration
 
