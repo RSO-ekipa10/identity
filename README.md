@@ -37,13 +37,29 @@ the chart's ConfigMap and the secret ones from the Secret `identity-env` (organi
 | `PLATFORM_ADMIN_USERNAME` | no | User name of the first platform admin |
 | `PLATFORM_ADMIN_PASSWORD` | **yes** | Its temporary password; the first login asks for a new one |
 
+## Run locally
+
+```bash
+docker compose up -d --build     # Keycloak at http://localhost:8081 (admin console /admin), health at :9001
+docker compose down -v           # stop it and delete its data
+```
+
+The values in `compose.yaml` are for this machine only. The tenants service's local defaults
+(`AUTH_ISSUER=http://localhost:8081/realms/chance`, audience `chance`) match this setup, so it verifies the tokens of
+this Keycloak without further settings.
+
 ## Tests
 
 ```bash
 npm run lint
 npm run typecheck
 npm test                         # static checks of the realm, the entrypoint and the Dockerfile
+npm run test:integration         # builds the image and checks the realm on a real Keycloak (needs Docker)
 ```
+
+The integration tests start `compose.yaml` and check what the services rely on: the issuer and its signing keys,
+health on the management port only, the filled-in placeholders, what the `tenants` service account may and may not
+do, and the organization in a member's access token.
 
 ## Known limitations
 
