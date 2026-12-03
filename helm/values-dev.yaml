@@ -1,0 +1,4 @@
+# Dev overrides for a local cluster: readable logs with more detail.
+env:
+  KC_LOG_CONSOLE_OUTPUT: default
+  KC_LOG_LEVEL: info,org.keycloak.events:debug

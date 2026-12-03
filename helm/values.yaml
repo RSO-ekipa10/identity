@@ -1,0 +1,69 @@
+# Defaults, safe for a local cluster; values-dev.yaml and values-prod.yaml override them. The pipeline sets
+# image.repository and image.tag (sha-<commit>) with --set-string; secrets never go into values.
+
+image:
+  repository: docker.io/example/identity
+  tag: latest
+  pullPolicy: IfNotPresent
+
+# One replica with a local cache; the Deployment replaces it with the Recreate strategy.
+replicaCount: 1
+
+service:
+  port: 8080
+
+podAnnotations: {}
+
+# Secret settings come from this Secret (the pipeline creates it from the organization secret IDENTITY_ENV):
+# KC_DB_USERNAME, KC_DB_PASSWORD, KC_BOOTSTRAP_ADMIN_USERNAME, KC_BOOTSTRAP_ADMIN_PASSWORD, TENANTS_CLIENT_SECRET,
+# PAYMENTS_CLIENT_SECRET, MARKET_MAKER_CLIENT_SECRET, MARKETS_CLIENT_SECRET, TENANTS_MARKETS_CLIENT_SECRET,
+# PLATFORM_ADMIN_PASSWORD, PLATFORM_ADMIN_EMAIL (the first platform admin's real address, kept out of the tracked
+# files), SMTP_USER and SMTP_PASSWORD (the login at the mail relay that sends the verification mails) and
+# GOOGLE_CLIENT_SECRET (the secret of the Google OAuth client of the login with Google). Keycloak does not start while
+# one of them is missing. The Deployment lists this Secret after the ConfigMap in envFrom, so its values win.
+existingSecret: identity-env
+
+# Non-secret settings, rendered into a ConfigMap (every value a string).
+env:
+  # Keycloak's own database on the shared PostgreSQL server.
+  KC_DB_URL: jdbc:postgresql://postgres:5432/keycloak
+  # Public address of Keycloak as the browser sees it; also the issuer of every token.
+  KC_HOSTNAME: http://localhost:8081
+  CHANCE_WEB_URL: http://localhost:5173
+  PLATFORM_ADMIN_USERNAME: platform-admin
+  KC_LOG_CONSOLE_OUTPUT: json
+  KC_LOG_LEVEL: info
+  # Heap as a share of the container's memory limit.
+  JAVA_OPTS_KC_HEAP: -XX:MaxRAMPercentage=70
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 768Mi
+  limits:
+    memory: 1Gi
+
+probes:
+  startup:
+    path: /health/started
+    periodSeconds: 5
+    failureThreshold: 60
+  readiness:
+    path: /health/ready
+    periodSeconds: 10
+    failureThreshold: 3
+  liveness:
+    path: /health/live
+    periodSeconds: 15
+    failureThreshold: 4
+
+# Admits the gateway and the Pods of this namespace; needs a network policy engine in the cluster.
+networkPolicy:
+  enabled: false
+  gatewayNamespaceLabels:
+    kubernetes.io/metadata.name: gateway
+  gatewayPodLabels:
+    app.kubernetes.io/name: traefik
+
+smokeTest:
+  image: docker.io/library/busybox:1.38.0@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4

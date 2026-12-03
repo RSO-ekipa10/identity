@@ -1,0 +1,7 @@
+apiVersion: v2
+name: identity
+description: Identity provider of Chance (Keycloak 26 with the realm "chance").
+type: application
+# Bump the chart version with every chart change; the pipeline sets the image tag (sha-<commit>).
+version: 0.2.0
+appVersion: "26.8.2"

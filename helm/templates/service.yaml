@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "identity.fullname" . }}
+  labels:
+    {{- include "identity.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "identity.selectorLabels" . | nindent 4 }}
+  ports:
+    # Realm and OpenID Connect endpoints; the gateway publishes this port.
+    - name: http
+      port: {{ .Values.service.port }}
+      targetPort: http
+      protocol: TCP
+    # The management port (9000, health) is left out on purpose: the kubelet probes it on the Pod directly.
