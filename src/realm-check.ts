@@ -66,6 +66,10 @@ function checkWebClient(web: Record<string, unknown>, problems: string[]): void 
   for (const scope of ["roles", ORGANIZATION_SCOPE, "basic"]) {
     if (!scopes.includes(scope)) problems.push(`web: default client scope "${scope}" is missing (the services read its claims)`);
   }
+  // Any script on the web app's origin could ask for an offline token, and one outlives the logout and the session.
+  if ([...scopes, ...strings(web["optionalClientScopes"])].includes("offline_access")) {
+    problems.push('web: the scope "offline_access" is not allowed (an offline token outlives the logout and the SSO session)');
+  }
   checkProtocolMappers("web", web, problems, true);
 }
 
