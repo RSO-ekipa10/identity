@@ -152,3 +152,19 @@ describe("the checks catch a weakened realm", () => {
     expect(problems.some((problem) => expected.test(problem)), problems.join("\n")).toBe(true);
   });
 });
+
+describe("the image", () => {
+  it("refuses to start without any of the realm's settings", () => {
+    const entrypoint = read("docker-entrypoint.sh");
+    for (const name of REALM_PLACEHOLDERS) expect(entrypoint).toMatch(new RegExp(`^\\s+${name}$`, "m"));
+  });
+
+  it("pins the Keycloak base image by digest and imports the realm on start", () => {
+    const dockerfile = read("Dockerfile");
+    const bases = [...dockerfile.matchAll(/^FROM (\S+)/gm)].map((match) => match[1] ?? "");
+    expect(bases.length).toBeGreaterThan(0);
+    for (const base of bases) expect(base).toMatch(/^quay\.io\/keycloak\/keycloak:\d+\.\d+\.\d+@sha256:[0-9a-f]{64}$/);
+    expect(dockerfile).toContain("realm/chance-realm.json /opt/keycloak/data/import/");
+    expect(dockerfile).toMatch(/CMD \["start", "--optimized", "--import-realm"\]/);
+  });
+});
