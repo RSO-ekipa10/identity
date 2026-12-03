@@ -37,6 +37,17 @@ the chart's ConfigMap and the secret ones from the Secret `identity-env` (organi
 | `PLATFORM_ADMIN_USERNAME` | no | User name of the first platform admin |
 | `PLATFORM_ADMIN_PASSWORD` | **yes** | Its temporary password; the first login asks for a new one |
 
+## Run locally
+
+```bash
+docker compose up -d --build     # Keycloak at http://localhost:8081 (admin console /admin), health at :9001
+docker compose down -v           # stop it and delete its data
+```
+
+The values in `compose.yaml` are for this machine only. The tenants service's local defaults
+(`AUTH_ISSUER=http://localhost:8081/realms/chance`, audience `chance`) match this setup, so it verifies the tokens of
+this Keycloak without further settings.
+
 ## Tests
 
 ```bash

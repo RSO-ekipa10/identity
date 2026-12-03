@@ -159,6 +159,17 @@ describe("the image", () => {
     for (const name of REALM_PLACEHOLDERS) expect(entrypoint).toMatch(new RegExp(`^\\s+${name}$`, "m"));
   });
 
+  it("has a local value for every secret in compose.yaml, which the chart keeps out of its ConfigMap", () => {
+    const compose = read("compose.yaml");
+    const schema = JSON.parse(read("helm/values.schema.json")) as Json;
+    const notInConfigMap: string[] = schema["properties"]["env"]["propertyNames"]["not"]["enum"];
+    for (const name of REALM_PLACEHOLDERS.filter((placeholder) => /SECRET|PASSWORD/.test(placeholder))) {
+      expect(compose, name).toMatch(new RegExp(`^\\s+${name}: \\S+ # hooks:allow local development only$`, "m"));
+      expect(notInConfigMap, name).toContain(name);
+      expect(read("helm/values.yaml"), name).toContain(name);
+    }
+  });
+
   it("pins the Keycloak base image by digest and imports the realm on start", () => {
     const dockerfile = read("Dockerfile");
     const bases = [...dockerfile.matchAll(/^FROM (\S+)/gm)].map((match) => match[1] ?? "");
