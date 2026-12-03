@@ -10,7 +10,12 @@ const ROOT = new URL("../../", import.meta.url).pathname;
 const BASE = "http://localhost:8081";
 const MANAGEMENT = "http://localhost:9001";
 const ADMIN = `${BASE}/admin/realms/chance`;
-const LOCAL = { tenantsSecret: "tenants-local-secret", admin: "admin", adminPassword: "admin-local-only" }; // hooks:allow local development values
+const LOCAL = {
+  tenantsSecret: "tenants-local-secret",
+  paymentsSecret: "payments-local-secret",
+  admin: "admin",
+  adminPassword: "admin-local-only",
+}; // hooks:allow local development values
 
 type Json = Record<string, any>;
 
@@ -29,6 +34,8 @@ async function tokenFor(realm: string, form: Record<string, string>): Promise<st
 
 /** What the tenants service gets with its client credentials. */
 const tenantsToken = () => tokenFor("chance", { grant_type: "client_credentials", client_id: "tenants", client_secret: LOCAL.tenantsSecret });
+/** What the payments service gets with its client credentials. */
+const paymentsToken = () => tokenFor("chance", { grant_type: "client_credentials", client_id: "payments", client_secret: LOCAL.paymentsSecret });
 /** Keycloak's own admin, to set up what the test needs. */
 const masterToken = () =>
   tokenFor("master", { grant_type: "password", client_id: "admin-cli", username: LOCAL.admin, password: LOCAL.adminPassword });
@@ -134,6 +141,52 @@ describe("the tenants service account", () => {
     expect((await api(tenants, "POST", "/roles", { name: `extra-${randomUUID()}` })).status).toBe(403);
     expect((await api(tenants, "POST", "/clients", { clientId: `extra-${randomUUID()}` })).status).toBe(403);
     expect([401, 403]).toContain((await api(tenants, "GET", `${BASE}/admin/realms/master/users`)).status);
+  });
+});
+
+describe("the payments service account", () => {
+  it("gets a token by client credentials with the audience chance and nothing that grants rights", async () => {
+    const token = claims(await paymentsToken());
+
+    expect(token).toMatchObject({ iss: `${BASE}/realms/chance`, azp: "payments" });
+    expect([token["aud"]].flat()).toContain("chance");
+    // No role of ours and no admin right: trading tells it apart from a user and from the tenants account.
+    const roles = (token["realm_access"]?.["roles"] ?? []) as string[];
+    for (const role of ["platform-admin", "tenant-admin", "trader"]) expect(roles).not.toContain(role);
+    expect(Object.keys(token["resource_access"] ?? {})).not.toContain("realm-management");
+    expect(String(token["scope"]).split(" ")).not.toContain("kc-admin-api");
+    expect(token["organization"]).toBeUndefined();
+  });
+
+  it("is turned away by the Admin REST API, for reading and for writing", async () => {
+    const payments = await paymentsToken();
+    for (const [method, path, body] of [
+      ["GET", "/organizations"],
+      ["GET", "/users"],
+      ["GET", "/roles/trader"],
+      ["POST", "/roles", { name: `extra-${randomUUID()}` }],
+      ["GET", `${BASE}/admin/realms/master/users`],
+    ] as const) {
+      expect([401, 403], `${method} ${path}`).toContain((await api(payments, method, path, body)).status);
+    }
+  });
+
+  it("gets no token with a wrong secret, and none for a user's password", async () => {
+    const request = (form: Record<string, string>) =>
+      fetch(`${BASE}/realms/chance/protocol/openid-connect/token`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams(form),
+      });
+    expect((await request({ grant_type: "client_credentials", client_id: "payments", client_secret: "not-the-secret" })).status).toBe(401);
+    const password = await request({
+      grant_type: "password",
+      client_id: "payments",
+      client_secret: LOCAL.paymentsSecret,
+      username: "platform-admin",
+      password: "anything",
+    });
+    expect(password.ok).toBe(false);
   });
 });
 

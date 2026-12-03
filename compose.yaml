@@ -35,6 +35,7 @@ services:
       KC_BOOTSTRAP_ADMIN_PASSWORD: admin-local-only # hooks:allow local development only
       CHANCE_WEB_URL: http://localhost:5173
       TENANTS_CLIENT_SECRET: tenants-local-secret # hooks:allow local development only
+      PAYMENTS_CLIENT_SECRET: payments-local-secret # hooks:allow local development only
       PLATFORM_ADMIN_USERNAME: platform-admin
       PLATFORM_ADMIN_PASSWORD: platform-admin-local # hooks:allow local development only
       JAVA_OPTS_KC_HEAP: -XX:MaxRAMPercentage=70
