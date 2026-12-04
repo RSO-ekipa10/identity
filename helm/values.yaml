@@ -1,9 +1,11 @@
 # Defaults, safe for a local cluster; values-dev.yaml and values-prod.yaml override them. The pipeline sets
-# image.repository and image.tag (sha-<commit>) with --set-string; secrets never go into values.
+# image.repository, image.tag (sha-<commit>) and image.digest with --set-string; secrets never go into values.
 
 image:
   repository: docker.io/example/identity
   tag: latest
+  # sha256:<64 hex>; when set, the image is pulled by digest and the tag is only for people
+  digest: ""
   pullPolicy: IfNotPresent
 
 # One replica with a local cache; the Deployment replaces it with the Recreate strategy.
@@ -15,8 +17,9 @@ service:
 podAnnotations: {}
 
 # Secret settings come from this Secret (the pipeline creates it from the organization secret IDENTITY_ENV):
-# KC_DB_USERNAME, KC_DB_PASSWORD, KC_BOOTSTRAP_ADMIN_USERNAME, KC_BOOTSTRAP_ADMIN_PASSWORD, TENANTS_CLIENT_SECRET,
-# PAYMENTS_CLIENT_SECRET and PLATFORM_ADMIN_PASSWORD. Keycloak does not start while one of them is missing. The Deployment lists this Secret after
+# KC_DB_USERNAME, KC_DB_PASSWORD, KC_BOOTSTRAP_ADMIN_USERNAME, KC_BOOTSTRAP_ADMIN_PASSWORD, PLATFORM_ADMIN_PASSWORD and
+# the client secrets TENANTS_CLIENT_SECRET, PAYMENTS_CLIENT_SECRET, MARKET_MAKER_CLIENT_SECRET, MARKETS_CLIENT_SECRET
+# and TENANTS_MARKETS_CLIENT_SECRET. Keycloak does not start while one of them is missing. The Deployment lists this Secret after
 # the ConfigMap in envFrom, so its values win.
 existingSecret: identity-env
 
@@ -54,13 +57,17 @@ probes:
     periodSeconds: 15
     failureThreshold: 4
 
-# Admits the gateway and the Pods of this namespace; needs a network policy engine in the cluster.
+# Admits the gateway, its token check and the Pods of this namespace; needs a network policy engine in the cluster.
+# An empty label set would admit every Pod of the gateway namespace, so the schema refuses one.
 networkPolicy:
   enabled: false
   gatewayNamespaceLabels:
     kubernetes.io/metadata.name: gateway
   gatewayPodLabels:
     app.kubernetes.io/name: traefik
+  # oauth2-proxy of the gateway chart: it checks tokens against the realm's signing keys
+  tokenCheckPodLabels:
+    app.kubernetes.io/name: oauth2-proxy
 
 smokeTest:
   image: docker.io/library/busybox:1.38.0@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4

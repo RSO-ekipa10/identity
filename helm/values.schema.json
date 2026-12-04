@@ -12,6 +12,7 @@
       "properties": {
         "repository": { "type": "string", "minLength": 1 },
         "tag": { "type": "string", "minLength": 1 },
+        "digest": { "type": "string", "pattern": "^(sha256:[0-9a-f]{64})?$" },
         "pullPolicy": { "type": "string", "enum": ["Always", "IfNotPresent", "Never"] }
       }
     },
@@ -46,7 +47,10 @@
             "KC_BOOTSTRAP_ADMIN_USERNAME",
             "KC_BOOTSTRAP_ADMIN_PASSWORD",
             "TENANTS_CLIENT_SECRET",
-    "PAYMENTS_CLIENT_SECRET",
+            "PAYMENTS_CLIENT_SECRET",
+            "MARKET_MAKER_CLIENT_SECRET",
+            "MARKETS_CLIENT_SECRET",
+            "TENANTS_MARKETS_CLIENT_SECRET",
             "PLATFORM_ADMIN_PASSWORD"
           ]
         }
@@ -68,11 +72,12 @@
     "networkPolicy": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["enabled"],
+      "required": ["enabled", "gatewayNamespaceLabels", "gatewayPodLabels", "tokenCheckPodLabels"],
       "properties": {
         "enabled": { "type": "boolean" },
-        "gatewayNamespaceLabels": { "type": "object", "additionalProperties": { "type": "string" } },
-        "gatewayPodLabels": { "type": "object", "additionalProperties": { "type": "string" } }
+        "gatewayNamespaceLabels": { "$ref": "#/definitions/labels" },
+        "gatewayPodLabels": { "$ref": "#/definitions/labels" },
+        "tokenCheckPodLabels": { "$ref": "#/definitions/labels" }
       }
     },
     "smokeTest": {
@@ -85,6 +90,12 @@
     }
   },
   "definitions": {
+    "labels": {
+      "type": "object",
+      "description": "matchLabels of a NetworkPolicy peer; never empty, which would select every Pod",
+      "minProperties": 1,
+      "additionalProperties": { "type": "string" }
+    },
     "probe": {
       "type": "object",
       "additionalProperties": false,

@@ -56,6 +56,14 @@ describe("the checks catch a weakened realm", () => {
     ["short passwords", (r) => (r["passwordPolicy"] = "length(8)"), /12 characters/],
     ["long-lived tokens", (r) => (r["accessTokenLifespan"] = 3600), /15 minutes/],
     ["a missing role", (r) => (r["roles"]["realm"] = r["roles"]["realm"].filter((x: Json) => x["name"] !== "platform-admin")), /"platform-admin" is missing/],
+    ["a retired role as a default role", (r) => (r["defaultRole"] = { name: "default-roles-chance", composites: { realm: ["offline_access", "trader"] } }), /realm role "trader" is a default role/],
+    ["a retired role in the old default roles", (r) => (r["defaultRoles"] = ["tenant-admin"]), /realm role "tenant-admin" is a default role/],
+    [
+      "a composite role that contains a retired role",
+      (r) => (r["roles"]["realm"][0]["composites"] = { realm: ["tenant-admin"] }),
+      /realm role platform-admin: a composite that contains the retired role "tenant-admin"/,
+    ],
+    ["a retired role assigned to the platform admin", (r) => r["users"][1]["realmRoles"].push("tenant-admin"), /holds the retired realm role tenant-admin/],
     ["no built-in client scopes", (r) => delete r["attributes"]["CreateDefaultClientScopes"], /CreateDefaultClientScopes must be "true"/],
     ["no organization scope", (r) => (r["clientScopes"] = []), /client scope "chance-organization" is missing/],
     ["another client scope in the file", (r) => r["clientScopes"].push({ name: "organization", protocol: "openid-connect" }), /client scope organization: not allowed/],
@@ -101,6 +109,8 @@ describe("the checks catch a weakened realm", () => {
       },
       /"chance-organization" must be one of its default client scopes/,
     ],
+    ["the built-in organization scope on the web client", (r) => clientOf(r, "web")["defaultClientScopes"].push("organization"), /web: the built-in scope "organization" is not allowed/],
+    ["the built-in organization scope as an optional one", (r) => clientOf(r, "web")["optionalClientScopes"].push("organization"), /web: the built-in scope "organization" is not allowed/],
     ["no audience", (r) => (clientOf(r, "web")["protocolMappers"] = []), /audience mapper/],
     ["offline tokens for the web client", (r) => clientOf(r, "web")["optionalClientScopes"].push("offline_access"), /"offline_access" is not allowed/],
     ["offline tokens by default for the web client", (r) => clientOf(r, "web")["defaultClientScopes"].push("offline_access"), /"offline_access" is not allowed/],
@@ -108,7 +118,7 @@ describe("the checks catch a weakened realm", () => {
     [
       "a client nobody listed",
       (r) => r["clients"].push({ clientId: "extra", publicClient: false, secret: "${TENANTS_CLIENT_SECRET}" }),
-      /client extra: not an allowed client \(allowed: web, tenants, payments\)/,
+      /client extra: not an allowed client \(allowed: web, tenants, payments, /,
     ],
     ["no admin API scope for the service account", (r) => (clientOf(r, "tenants")["defaultClientScopes"] = ["basic", "roles"]), /kc-admin-api" is missing/],
     ["profile data in the service token", (r) => clientOf(r, "tenants")["defaultClientScopes"].push("profile"), /only basic, roles and kc-admin-api/],
@@ -123,6 +133,11 @@ describe("the checks catch a weakened realm", () => {
       "an audience mapper on tenants",
       (r) => (clientOf(r, "tenants")["protocolMappers"] = [audienceMapper("chance")]),
       /tenants: no protocol mappers are allowed \(has: "audience chance" \(oidc-audience-mapper\)\)/,
+    ],
+    [
+      "an audience mapper on a client with admin roles",
+      (r) => (clientOf(r, "tenants")["protocolMappers"] = [audienceMapper("chance")]),
+      /tenants: a client whose service account holds admin roles must not carry an audience mapper/,
     ],
     [
       "a hardcoded role on tenants",
@@ -157,13 +172,32 @@ describe("the checks catch a weakened realm", () => {
     ],
     [
       "a realm role on the payments account",
-      (r) => r["users"].push({ username: "service-account-payments", serviceAccountClientId: "payments", realmRoles: ["trader"] }),
+      (r) => r["users"].push({ username: "service-account-payments", serviceAccountClientId: "payments", realmRoles: ["platform-admin"] }),
       /payments: the service account holds no realm role and no admin role/,
     ],
     [
       "a client audience next to chance on payments",
       (r) => (clientOf(r, "payments")["protocolMappers"][0]["config"]["included.client.audience"] = "realm-management"),
       /payments: the audience mapper names only the custom audience "chance"/,
+    ],
+    // tenants-markets belongs to the tenants service, whose own client holds the admin roles: neither its secret nor
+    // its roles may end up here.
+    ["the tenants secret on tenants-markets", (r) => (clientOf(r, "tenants-markets")["secret"] = "${TENANTS_CLIENT_SECRET}"), /tenants-markets: the client secret must be the placeholder/],
+    [
+      "an admin role on the tenants-markets account",
+      (r) =>
+        r["users"].push({ username: "service-account-tenants-markets", serviceAccountClientId: "tenants-markets", clientRoles: { "realm-management": ["view-users"] } }),
+      /tenants-markets: the service account holds no realm role and no admin role/,
+    ],
+    [
+      "the admin roles of tenants on tenants-markets",
+      (r) =>
+        r["users"].push({
+          username: "service-account-tenants-markets",
+          serviceAccountClientId: "tenants-markets",
+          clientRoles: { "realm-management": ["manage-organizations", "manage-users"] },
+        }),
+      /tenants-markets: a client whose service account holds admin roles must not carry an audience mapper/,
     ],
     ["a literal password", (r) => (r["users"][1]["credentials"][0]["value"] = "Secret-password-1"), /credential value/],
     ["a permanent imported password", (r) => (r["users"][1]["credentials"][0]["temporary"] = false), /temporary/],
@@ -215,6 +249,12 @@ describe("the service accounts that only get tokens", () => {
       expect(problems.some((problem) => problem.startsWith(`${id}: `) && expected.test(problem)), problems.join("\n")).toBe(true);
     },
   );
+
+  it("takes another client's secret as a mistake", () => {
+    // Easy to paste: two neighbouring clients of one team.
+    const problems = mutated((r) => (clientOf(r, "markets")["secret"] = "${MARKET_MAKER_CLIENT_SECRET}"));
+    expect(problems.some((problem) => /^markets: the client secret must be the placeholder/.test(problem)), problems.join("\n")).toBe(true);
+  });
 
   it.each(accounts.map(([id]) => id))("%s is missing", (id) => {
     expect(mutated((r) => (r["clients"] = r["clients"].filter((c: Json) => c["clientId"] !== id)))).toContain(`client "${id}" is missing`);

@@ -5,7 +5,7 @@ env:
   # Both depend on the public host and are set at deploy time; leave them empty here. KC_HOSTNAME is the issuer of
   # every token (AUTH_ISSUER of the services without /realms/chance); CHANCE_WEB_URL is where the web app runs. Left
   # empty, Keycloak refuses to start ("missing settings: KC_HOSTNAME CHANCE_WEB_URL", exit 64) instead of issuing
-  # tokens and redirects for localhost.
+  # tokens and redirects for the development address of values.yaml.
   KC_HOSTNAME: ""
   CHANCE_WEB_URL: ""
   KC_LOG_CONSOLE_OUTPUT: json

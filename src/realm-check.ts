@@ -7,6 +7,12 @@ export type Realm = Record<string, unknown>;
 /** The realm role the services check (plan section 3). The tenant role is a group of the organization (token contract v2). */
 export const REALM_ROLES = ["platform-admin"] as const;
 
+/**
+ * The tenant roles of token contract v1. The services read the tenant role from the member's group in the organization
+ * and ignore "realm_access" for it, so a user holding one of these would only mislead whoever reads the token.
+ */
+export const RETIRED_ROLES: readonly string[] = ["tenant-admin", "trader"];
+
 /** Audience of every token for our API; the services refuse other tokens. */
 export const API_AUDIENCE = "chance";
 
@@ -24,7 +30,12 @@ const GROUP_MAPPER = "oidc-organization-group-membership-mapper";
 export const TENANTS_ADMIN_ROLES = ["manage-organizations", "manage-users", "view-users", "query-users", "view-realm"];
 
 /** Service accounts that only get tokens to call another service, each with the setting that holds its secret. */
-export const TOKEN_CLIENTS: Readonly<Record<string, string>> = { payments: "PAYMENTS_CLIENT_SECRET" };
+export const TOKEN_CLIENTS: Readonly<Record<string, string>> = {
+  payments: "PAYMENTS_CLIENT_SECRET",
+  "market-maker": "MARKET_MAKER_CLIENT_SECRET",
+  markets: "MARKETS_CLIENT_SECRET",
+  "tenants-markets": "TENANTS_MARKETS_CLIENT_SECRET",
+};
 
 /** Every client the realm file may define: the web app, the tenants account and the token clients. */
 export const REALM_CLIENTS: readonly string[] = ["web", "tenants", ...Object.keys(TOKEN_CLIENTS)];
@@ -34,6 +45,9 @@ export const REALM_PLACEHOLDERS = [
   "CHANCE_WEB_URL",
   "TENANTS_CLIENT_SECRET",
   "PAYMENTS_CLIENT_SECRET",
+  "MARKET_MAKER_CLIENT_SECRET",
+  "MARKETS_CLIENT_SECRET",
+  "TENANTS_MARKETS_CLIENT_SECRET",
   "PLATFORM_ADMIN_USERNAME",
   "PLATFORM_ADMIN_PASSWORD",
 ];
@@ -84,6 +98,11 @@ function checkWebClient(web: Record<string, unknown>, problems: string[]): void 
     if (!scopes.includes(scope)) problems.push(`web: default client scope "${scope}" is missing (the services read its claims)`);
   }
   const requestable = [...scopes, ...strings(web["optionalClientScopes"])];
+  // The built-in scope has no group mapper, and Keycloak refuses "organization" next to "chance-organization:<alias>"
+  // in one request or asks the user to pick an organization.
+  if (requestable.includes("organization")) {
+    problems.push(`web: the built-in scope "organization" is not allowed (no group mapper; the web app asks for "${ORGANIZATION_SCOPE}:<alias>")`);
+  }
   // Any script on the web app's origin could ask for an offline token, and one outlives the logout and the session.
   if (requestable.includes("offline_access")) {
     problems.push('web: the scope "offline_access" is not allowed (an offline token outlives the logout and the SSO session)');
@@ -218,8 +237,9 @@ function checkTenantsClient(tenants: Record<string, unknown>, realm: Realm, prob
 }
 
 /**
- * A service account that only gets tokens and sends them to another service (payments calls trading). It holds no
- * role of any kind and no admin scope, so the Admin REST API refuses its token, and carries no profile data.
+ * A service account that only gets tokens and sends them to another service (payments, markets and the market maker
+ * call trading, tenants calls markets). It holds no role of any kind and no admin scope, so the Admin REST API refuses its token, and carries
+ * no profile data.
  */
 function checkTokenClient(name: string, secretSetting: string, account: Record<string, unknown>, realm: Realm, problems: string[]): void {
   checkServiceAccount(name, secretSetting, account, problems);
@@ -249,11 +269,50 @@ function checkUsers(realm: Realm, problems: string[]): void {
     if (list(user["credentials"]).length > 0 && !strings(user["requiredActions"]).includes("UPDATE_PASSWORD")) {
       problems.push(`user ${name}: an imported password needs the required action UPDATE_PASSWORD`);
     }
+    const retired = strings(user["realmRoles"]).filter((role) => RETIRED_ROLES.includes(role));
+    if (retired.length > 0) {
+      problems.push(`user ${name}: holds the retired realm role ${retired.join(", ")} (the tenant role is a group of the organization)`);
+    }
   }
   const platformAdmins = list(realm["users"])
     .filter(isRecord)
     .filter((user) => strings(user["realmRoles"]).includes("platform-admin"));
   if (platformAdmins.length !== 1) problems.push("exactly one platform admin is created with the realm");
+}
+
+/** Nobody gets a retired role by default, and no realm role brings one along as a composite. */
+function checkRetiredRoles(realm: Realm, problems: string[]): void {
+  const defaultRole = isRecord(realm["defaultRole"]) ? realm["defaultRole"] : {};
+  const defaultComposites = isRecord(defaultRole["composites"]) ? defaultRole["composites"] : {};
+  // "defaultRoles" is the form older exports use; an import still honours it.
+  const defaults = [...strings(defaultComposites["realm"]), ...strings(realm["defaultRoles"])];
+  for (const role of RETIRED_ROLES.filter((retired) => defaults.includes(retired))) {
+    problems.push(`realm role "${role}" is a default role (retired: nobody gets it by default)`);
+  }
+  const roles = isRecord(realm["roles"]) ? list(realm["roles"]["realm"]).filter(isRecord) : [];
+  for (const role of roles) {
+    const composites = isRecord(role["composites"]) ? strings(role["composites"]["realm"]) : [];
+    for (const retired of RETIRED_ROLES.filter((name) => composites.includes(name))) {
+      problems.push(`realm role ${String(role["name"])}: a composite that contains the retired role "${retired}"`);
+    }
+  }
+}
+
+/**
+ * A client whose service account holds Admin REST API roles carries no audience mapper. With "chance" in its token
+ * every service would accept it, and each of them would then hold a bearer token the Admin REST API accepts too. Such
+ * a client calls other services through a second client without those roles (tenants-markets for tenants).
+ */
+function checkAdminClientsCarryNoAudience(realm: Realm, problems: string[]): void {
+  for (const user of list(realm["users"]).filter(isRecord)) {
+    const clientId = user["serviceAccountClientId"];
+    const clientRoles = isRecord(user["clientRoles"]) ? user["clientRoles"] : {};
+    if (typeof clientId !== "string" || strings(clientRoles["realm-management"]).length === 0) continue;
+    const mappers = list(client(realm, clientId)?.["protocolMappers"]).filter(isRecord);
+    if (mappers.some((mapper) => mapper["protocolMapper"] === AUDIENCE_MAPPER)) {
+      problems.push(`${clientId}: a client whose service account holds admin roles must not carry an audience mapper (every service would accept its token)`);
+    }
+  }
 }
 
 /** Returns every problem of the realm file; an empty list means it passes. */
@@ -273,6 +332,7 @@ export function checkRealm(realm: Realm): string[] {
 
   const roles = isRecord(realm["roles"]) ? list(realm["roles"]["realm"]).filter(isRecord).map((role) => role["name"]) : [];
   for (const role of REALM_ROLES) if (!roles.includes(role)) problems.push(`realm role "${role}" is missing`);
+  checkRetiredRoles(realm, problems);
   checkOrganizationScope(realm, problems);
 
   const web = client(realm, "web");
@@ -296,6 +356,7 @@ export function checkRealm(realm: Realm): string[] {
     }
   }
   checkUsers(realm, problems);
+  checkAdminClientsCarryNoAudience(realm, problems);
 
   const used = placeholdersIn(realm);
   for (const name of used) if (!REALM_PLACEHOLDERS.includes(name)) problems.push(`placeholder ${name} is not in REALM_PLACEHOLDERS`);
