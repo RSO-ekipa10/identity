@@ -30,7 +30,11 @@ const GROUP_MAPPER = "oidc-organization-group-membership-mapper";
 export const TENANTS_ADMIN_ROLES = ["manage-organizations", "manage-users", "view-users", "query-users", "view-realm"];
 
 /** Service accounts that only get tokens to call another service, each with the setting that holds its secret. */
-export const TOKEN_CLIENTS: Readonly<Record<string, string>> = { payments: "PAYMENTS_CLIENT_SECRET" };
+export const TOKEN_CLIENTS: Readonly<Record<string, string>> = {
+  payments: "PAYMENTS_CLIENT_SECRET",
+  "market-maker": "MARKET_MAKER_CLIENT_SECRET",
+  markets: "MARKETS_CLIENT_SECRET",
+};
 
 /** Every client the realm file may define: the web app, the tenants account and the token clients. */
 export const REALM_CLIENTS: readonly string[] = ["web", "tenants", ...Object.keys(TOKEN_CLIENTS)];
@@ -40,6 +44,8 @@ export const REALM_PLACEHOLDERS = [
   "CHANCE_WEB_URL",
   "TENANTS_CLIENT_SECRET",
   "PAYMENTS_CLIENT_SECRET",
+  "MARKET_MAKER_CLIENT_SECRET",
+  "MARKETS_CLIENT_SECRET",
   "PLATFORM_ADMIN_USERNAME",
   "PLATFORM_ADMIN_PASSWORD",
 ];
@@ -229,8 +235,9 @@ function checkTenantsClient(tenants: Record<string, unknown>, realm: Realm, prob
 }
 
 /**
- * A service account that only gets tokens and sends them to another service (payments calls trading). It holds no
- * role of any kind and no admin scope, so the Admin REST API refuses its token, and carries no profile data.
+ * A service account that only gets tokens and sends them to another service (payments, markets and the market maker
+ * call trading). It holds no role of any kind and no admin scope, so the Admin REST API refuses its token, and carries
+ * no profile data.
  */
 function checkTokenClient(name: string, secretSetting: string, account: Record<string, unknown>, realm: Realm, problems: string[]): void {
   checkServiceAccount(name, secretSetting, account, problems);

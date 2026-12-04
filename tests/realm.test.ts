@@ -118,7 +118,7 @@ describe("the checks catch a weakened realm", () => {
     [
       "a client nobody listed",
       (r) => r["clients"].push({ clientId: "extra", publicClient: false, secret: "${TENANTS_CLIENT_SECRET}" }),
-      /client extra: not an allowed client \(allowed: web, tenants, payments\)/,
+      /client extra: not an allowed client \(allowed: web, tenants, payments, /,
     ],
     ["no admin API scope for the service account", (r) => (clientOf(r, "tenants")["defaultClientScopes"] = ["basic", "roles"]), /kc-admin-api" is missing/],
     ["profile data in the service token", (r) => clientOf(r, "tenants")["defaultClientScopes"].push("profile"), /only basic, roles and kc-admin-api/],
@@ -225,6 +225,12 @@ describe("the service accounts that only get tokens", () => {
       expect(problems.some((problem) => problem.startsWith(`${id}: `) && expected.test(problem)), problems.join("\n")).toBe(true);
     },
   );
+
+  it("takes another client's secret as a mistake", () => {
+    // Easy to paste: two neighbouring clients of one team.
+    const problems = mutated((r) => (clientOf(r, "markets")["secret"] = "${MARKET_MAKER_CLIENT_SECRET}"));
+    expect(problems.some((problem) => /^markets: the client secret must be the placeholder/.test(problem)), problems.join("\n")).toBe(true);
+  });
 
   it.each(accounts.map(([id]) => id))("%s is missing", (id) => {
     expect(mutated((r) => (r["clients"] = r["clients"].filter((c: Json) => c["clientId"] !== id)))).toContain(`client "${id}" is missing`);

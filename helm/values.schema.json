@@ -47,7 +47,9 @@
             "KC_BOOTSTRAP_ADMIN_USERNAME",
             "KC_BOOTSTRAP_ADMIN_PASSWORD",
             "TENANTS_CLIENT_SECRET",
-    "PAYMENTS_CLIENT_SECRET",
+            "PAYMENTS_CLIENT_SECRET",
+            "MARKET_MAKER_CLIENT_SECRET",
+            "MARKETS_CLIENT_SECRET",
             "PLATFORM_ADMIN_PASSWORD"
           ]
         }

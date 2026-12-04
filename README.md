@@ -28,9 +28,11 @@ holds that organization (its alias is the tenant id) with the user's group there
 | Client `web` | Public client of the web app: authorization code flow with PKCE (S256) only, redirects and origin only at `CHANCE_WEB_URL`; default scope `chance-organization`, never the built-in `organization`, asked for as `chance-organization:<alias>` so that exactly one organization is in the token; the audience `chance` in the access token; no offline tokens (they would outlive the logout) and no `kc-admin-api` scope |
 | Client `tenants` | Confidential service account of the tenants service, client credentials only; admin roles `manage-organizations`, `manage-users`, `view-users`, `query-users`, `view-realm`; scopes `basic`, `roles` and `kc-admin-api` (since Keycloak 26.8 the Admin REST API answers 401 to a token without it) |
 | Client `payments` | Confidential service account of the payments service, client credentials only, for its calls to trading. **No** admin role of any kind and no `kc-admin-api` scope, so the Admin REST API refuses its token; scopes `basic` and `roles` only; an audience mapper puts `chance` into its access token, which is why the other services accept it |
+| Client `market-maker`, client `markets` | Confidential service accounts like `payments`: client credentials only, no admin role, no `kc-admin-api`, scopes `basic` and `roles`, an audience mapper for `chance`. Their tokens call trading's internal API (the bot's book and offers; funding a market) |
 | Security | TLS required for external requests, brute-force protection, passwords of at least 12 characters, access tokens valid for 5 minutes, refresh tokens used once |
 
-The realm check accepts no client beyond these three: one nobody reviewed could hold any flow, scope or mapper.
+The realm check accepts no client beyond the ones in this table: one nobody reviewed could hold any flow, scope or
+mapper.
 
 ## Configuration
 
@@ -46,6 +48,8 @@ the chart's ConfigMap and the secret ones from the Secret `identity-env` (organi
 | `CHANCE_WEB_URL` | no | Where the web app runs (redirect URIs and web origin of the client `web`) |
 | `TENANTS_CLIENT_SECRET` | **yes** | Secret of the client `tenants` (the same value as the tenants service's `KEYCLOAK_CLIENT_SECRET`) |
 | `PAYMENTS_CLIENT_SECRET` | **yes** | Secret of the client `payments` (the same value as the payments service's `KEYCLOAK_CLIENT_SECRET`) |
+| `MARKET_MAKER_CLIENT_SECRET` | **yes** | Secret of the client `market-maker` (the same value as the market maker's client secret) |
+| `MARKETS_CLIENT_SECRET` | **yes** | Secret of the client `markets` (the same value as the markets service's client secret) |
 | `PLATFORM_ADMIN_USERNAME` | no | User name of the first platform admin |
 | `PLATFORM_ADMIN_PASSWORD` | **yes** | Its temporary password; the first login asks for a new one |
 
