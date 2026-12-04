@@ -54,13 +54,17 @@ probes:
     periodSeconds: 15
     failureThreshold: 4
 
-# Admits the gateway and the Pods of this namespace; needs a network policy engine in the cluster.
+# Admits the gateway, its token check and the Pods of this namespace; needs a network policy engine in the cluster.
+# An empty label set would admit every Pod of the gateway namespace, so the schema refuses one.
 networkPolicy:
   enabled: false
   gatewayNamespaceLabels:
     kubernetes.io/metadata.name: gateway
   gatewayPodLabels:
     app.kubernetes.io/name: traefik
+  # oauth2-proxy of the gateway chart: it checks tokens against the realm's signing keys
+  tokenCheckPodLabels:
+    app.kubernetes.io/name: oauth2-proxy
 
 smokeTest:
   image: docker.io/library/busybox:1.38.0@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4

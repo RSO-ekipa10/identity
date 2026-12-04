@@ -68,11 +68,12 @@
     "networkPolicy": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["enabled"],
+      "required": ["enabled", "gatewayNamespaceLabels", "gatewayPodLabels", "tokenCheckPodLabels"],
       "properties": {
         "enabled": { "type": "boolean" },
-        "gatewayNamespaceLabels": { "type": "object", "additionalProperties": { "type": "string" } },
-        "gatewayPodLabels": { "type": "object", "additionalProperties": { "type": "string" } }
+        "gatewayNamespaceLabels": { "$ref": "#/definitions/labels" },
+        "gatewayPodLabels": { "$ref": "#/definitions/labels" },
+        "tokenCheckPodLabels": { "$ref": "#/definitions/labels" }
       }
     },
     "smokeTest": {
@@ -85,6 +86,12 @@
     }
   },
   "definitions": {
+    "labels": {
+      "type": "object",
+      "description": "matchLabels of a NetworkPolicy peer; never empty, which would select every Pod",
+      "minProperties": 1,
+      "additionalProperties": { "type": "string" }
+    },
     "probe": {
       "type": "object",
       "additionalProperties": false,
