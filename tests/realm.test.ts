@@ -135,6 +135,11 @@ describe("the checks catch a weakened realm", () => {
       /tenants: no protocol mappers are allowed \(has: "audience chance" \(oidc-audience-mapper\)\)/,
     ],
     [
+      "an audience mapper on a client with admin roles",
+      (r) => (clientOf(r, "tenants")["protocolMappers"] = [audienceMapper("chance")]),
+      /tenants: a client whose service account holds admin roles must not carry an audience mapper/,
+    ],
+    [
       "a hardcoded role on tenants",
       (r) => (clientOf(r, "tenants")["protocolMappers"] = [hardcodedRole("platform-admin")]),
       /tenants: no protocol mappers are allowed \(has: "hardcoded platform-admin" \(oidc-hardcoded-role-mapper\)\)/,
@@ -174,6 +179,25 @@ describe("the checks catch a weakened realm", () => {
       "a client audience next to chance on payments",
       (r) => (clientOf(r, "payments")["protocolMappers"][0]["config"]["included.client.audience"] = "realm-management"),
       /payments: the audience mapper names only the custom audience "chance"/,
+    ],
+    // tenants-markets belongs to the tenants service, whose own client holds the admin roles: neither its secret nor
+    // its roles may end up here.
+    ["the tenants secret on tenants-markets", (r) => (clientOf(r, "tenants-markets")["secret"] = "${TENANTS_CLIENT_SECRET}"), /tenants-markets: the client secret must be the placeholder/],
+    [
+      "an admin role on the tenants-markets account",
+      (r) =>
+        r["users"].push({ username: "service-account-tenants-markets", serviceAccountClientId: "tenants-markets", clientRoles: { "realm-management": ["view-users"] } }),
+      /tenants-markets: the service account holds no realm role and no admin role/,
+    ],
+    [
+      "the admin roles of tenants on tenants-markets",
+      (r) =>
+        r["users"].push({
+          username: "service-account-tenants-markets",
+          serviceAccountClientId: "tenants-markets",
+          clientRoles: { "realm-management": ["manage-organizations", "manage-users"] },
+        }),
+      /tenants-markets: a client whose service account holds admin roles must not carry an audience mapper/,
     ],
     ["a literal password", (r) => (r["users"][1]["credentials"][0]["value"] = "Secret-password-1"), /credential value/],
     ["a permanent imported password", (r) => (r["users"][1]["credentials"][0]["temporary"] = false), /temporary/],

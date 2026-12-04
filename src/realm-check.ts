@@ -34,6 +34,7 @@ export const TOKEN_CLIENTS: Readonly<Record<string, string>> = {
   payments: "PAYMENTS_CLIENT_SECRET",
   "market-maker": "MARKET_MAKER_CLIENT_SECRET",
   markets: "MARKETS_CLIENT_SECRET",
+  "tenants-markets": "TENANTS_MARKETS_CLIENT_SECRET",
 };
 
 /** Every client the realm file may define: the web app, the tenants account and the token clients. */
@@ -46,6 +47,7 @@ export const REALM_PLACEHOLDERS = [
   "PAYMENTS_CLIENT_SECRET",
   "MARKET_MAKER_CLIENT_SECRET",
   "MARKETS_CLIENT_SECRET",
+  "TENANTS_MARKETS_CLIENT_SECRET",
   "PLATFORM_ADMIN_USERNAME",
   "PLATFORM_ADMIN_PASSWORD",
 ];
@@ -236,7 +238,7 @@ function checkTenantsClient(tenants: Record<string, unknown>, realm: Realm, prob
 
 /**
  * A service account that only gets tokens and sends them to another service (payments, markets and the market maker
- * call trading). It holds no role of any kind and no admin scope, so the Admin REST API refuses its token, and carries
+ * call trading, tenants calls markets). It holds no role of any kind and no admin scope, so the Admin REST API refuses its token, and carries
  * no profile data.
  */
 function checkTokenClient(name: string, secretSetting: string, account: Record<string, unknown>, realm: Realm, problems: string[]): void {
@@ -296,6 +298,23 @@ function checkRetiredRoles(realm: Realm, problems: string[]): void {
   }
 }
 
+/**
+ * A client whose service account holds Admin REST API roles carries no audience mapper. With "chance" in its token
+ * every service would accept it, and each of them would then hold a bearer token the Admin REST API accepts too. Such
+ * a client calls other services through a second client without those roles (tenants-markets for tenants).
+ */
+function checkAdminClientsCarryNoAudience(realm: Realm, problems: string[]): void {
+  for (const user of list(realm["users"]).filter(isRecord)) {
+    const clientId = user["serviceAccountClientId"];
+    const clientRoles = isRecord(user["clientRoles"]) ? user["clientRoles"] : {};
+    if (typeof clientId !== "string" || strings(clientRoles["realm-management"]).length === 0) continue;
+    const mappers = list(client(realm, clientId)?.["protocolMappers"]).filter(isRecord);
+    if (mappers.some((mapper) => mapper["protocolMapper"] === AUDIENCE_MAPPER)) {
+      problems.push(`${clientId}: a client whose service account holds admin roles must not carry an audience mapper (every service would accept its token)`);
+    }
+  }
+}
+
 /** Returns every problem of the realm file; an empty list means it passes. */
 export function checkRealm(realm: Realm): string[] {
   const problems: string[] = [];
@@ -337,6 +356,7 @@ export function checkRealm(realm: Realm): string[] {
     }
   }
   checkUsers(realm, problems);
+  checkAdminClientsCarryNoAudience(realm, problems);
 
   const used = placeholdersIn(realm);
   for (const name of used) if (!REALM_PLACEHOLDERS.includes(name)) problems.push(`placeholder ${name} is not in REALM_PLACEHOLDERS`);

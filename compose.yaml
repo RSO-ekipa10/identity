@@ -38,6 +38,7 @@ services:
       PAYMENTS_CLIENT_SECRET: payments-local-secret # hooks:allow local development only
       MARKET_MAKER_CLIENT_SECRET: market-maker-local-secret # hooks:allow local development only
       MARKETS_CLIENT_SECRET: markets-local-secret # hooks:allow local development only
+      TENANTS_MARKETS_CLIENT_SECRET: tenants-markets-local-secret # hooks:allow local development only
       PLATFORM_ADMIN_USERNAME: platform-admin
       PLATFORM_ADMIN_PASSWORD: platform-admin-local # hooks:allow local development only
       JAVA_OPTS_KC_HEAP: -XX:MaxRAMPercentage=70

@@ -13,6 +13,9 @@ const ADMIN = `${BASE}/admin/realms/chance`;
 const LOCAL = {
   tenantsSecret: "tenants-local-secret",
   paymentsSecret: "payments-local-secret",
+  marketMakerSecret: "market-maker-local-secret",
+  marketsSecret: "markets-local-secret",
+  tenantsMarketsSecret: "tenants-markets-local-secret",
   admin: "admin",
   adminPassword: "admin-local-only",
 }; // hooks:allow local development values
@@ -197,6 +200,29 @@ describe("the payments service account", () => {
       password: "anything",
     });
     expect(password.ok).toBe(false);
+  });
+});
+
+describe("the market-maker, markets and tenants-markets service accounts", () => {
+  it.each([
+    ["market-maker", LOCAL.marketMakerSecret],
+    ["markets", LOCAL.marketsSecret],
+    ["tenants-markets", LOCAL.tenantsMarketsSecret],
+  ])("%s gets a token with the audience chance, no role of ours and no admin right", async (clientId, secret) => {
+    const raw = await tokenFor("chance", { grant_type: "client_credentials", client_id: clientId, client_secret: secret });
+    const token = claims(raw);
+    // The callee tells these apart by azp: trading admits markets and the market maker, markets admits tenants-markets.
+    expect(token["azp"]).toBe(clientId);
+    expect([token["aud"]].flat()).toContain("chance");
+    const roles = (token["realm_access"]?.["roles"] ?? []) as string[];
+    for (const role of ["platform-admin", "tenant-admin", "trader"]) expect(roles).not.toContain(role);
+    expect(Object.keys(token["resource_access"] ?? {})).not.toContain("realm-management");
+    expect(token["organization"]).toBeUndefined();
+    expect([401, 403]).toContain((await api(raw, "GET", "/organizations")).status);
+  });
+
+  it("leaves the audience chance out of the tenants token, so no service accepts it", async () => {
+    expect([claims(await tenantsToken())["aud"]].flat()).not.toContain("chance");
   });
 });
 

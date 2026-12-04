@@ -5,7 +5,9 @@ checks the tokens it issues. A user may be a member of several organizations (te
 one of them: the web app signs in with the scope `chance-organization:<alias>`, and the token's `organization` claim
 holds that organization (its alias is the tenant id) with the user's group there, `/tenant-admin` or `/trader`
 (`organization.<alias>.groups`), next to the audience `chance`. `platform-admin` stays a realm role
-(`realm_access.roles`); no tenant role is a realm role any more (token contract v2).
+(`realm_access.roles`); no tenant role is a realm role any more (token contract v2). The tenants service keeps the
+organizations, members and groups in step through Keycloak's Admin REST API; payments, markets and the market maker
+get service tokens of their own without admin rights, which the other services accept like any token of the realm.
 
 ## What this repository holds
 
@@ -29,6 +31,8 @@ holds that organization (its alias is the tenant id) with the user's group there
 | Client `tenants` | Confidential service account of the tenants service, client credentials only; admin roles `manage-organizations`, `manage-users`, `view-users`, `query-users`, `view-realm`; scopes `basic`, `roles` and `kc-admin-api` (since Keycloak 26.8 the Admin REST API answers 401 to a token without it) |
 | Client `payments` | Confidential service account of the payments service, client credentials only, for its calls to trading. **No** admin role of any kind and no `kc-admin-api` scope, so the Admin REST API refuses its token; scopes `basic` and `roles` only; an audience mapper puts `chance` into its access token, which is why the other services accept it |
 | Client `market-maker`, client `markets` | Confidential service accounts like `payments`: client credentials only, no admin role, no `kc-admin-api`, scopes `basic` and `roles`, an audience mapper for `chance`. Their tokens call trading's internal API (the bot's book and offers; funding a market) |
+| Client `tenants-markets` | Confidential service account like `payments`, used by the tenants service only for its calls to the admission endpoint of markets: audience `chance`, no Admin REST API access. The client `tenants` holds the admin roles and carries no audience mapper, so no service accepts its token |
+| Token mappers | `web`, `payments`, `market-maker`, `markets` and `tenants-markets` hold exactly one protocol mapper, the audience mapper for `chance` (access token, no client audience); `tenants` holds none; the scope `chance-organization` holds exactly the two organization mappers. A hardcoded role or claim mapper could write `platform-admin` or an organization into a token, so the realm check refuses every other mapper, and any audience mapper on a client whose service account holds admin roles |
 | Security | TLS required for external requests, brute-force protection, passwords of at least 12 characters, access tokens valid for 5 minutes, refresh tokens used once |
 
 The realm check accepts no client beyond the ones in this table: one nobody reviewed could hold any flow, scope or
@@ -50,6 +54,7 @@ the chart's ConfigMap and the secret ones from the Secret `identity-env` (organi
 | `PAYMENTS_CLIENT_SECRET` | **yes** | Secret of the client `payments` (the same value as the payments service's `KEYCLOAK_CLIENT_SECRET`) |
 | `MARKET_MAKER_CLIENT_SECRET` | **yes** | Secret of the client `market-maker` (the same value as the market maker's client secret) |
 | `MARKETS_CLIENT_SECRET` | **yes** | Secret of the client `markets` (the same value as the markets service's client secret) |
+| `TENANTS_MARKETS_CLIENT_SECRET` | **yes** | Secret of the client `tenants-markets` (the same value as the tenants service's `MARKETS_ADMISSION_CLIENT_SECRET`) |
 | `PLATFORM_ADMIN_USERNAME` | no | User name of the first platform admin |
 | `PLATFORM_ADMIN_PASSWORD` | **yes** | Its temporary password; the first login asks for a new one |
 
@@ -75,9 +80,10 @@ npm run test:integration         # builds the image and checks the realm on a re
 
 The integration tests start `compose.yaml` and check what the services rely on: the issuer and its signing keys,
 health on the management port only, the filled-in placeholders, what the `tenants` service account may and may not
-do (organizations, members and their role groups, nothing else), that the `payments` token carries the audience but
-no right, and that a member's access token holds the requested organization with the member's group there, while
-the role in another organization stays out of it.
+do (organizations, members and their role groups, nothing else) and that its token lacks the audience `chance`, that
+the tokens of `payments`, `markets`, `market-maker` and `tenants-markets` carry the audience but no right, and that a
+member's access token holds the requested organization with the member's group there, while the role in another
+organization stays out of it.
 
 ## Known limitations
 
@@ -100,6 +106,8 @@ smoke test (Keycloak ready, the realm imported) and the rollback on failure is s
   account is given a role that way.
 - `oidc-audience-mapper` can add an audience in two ways (`included.custom.audience` and `included.client.audience`):
   the realm check requires the first and rejects the second.
+- Every client secret is a required setting: a new one stops Keycloak at start (exit 64) until the Secret
+  `identity-env` holds it, so it goes into the organization secret `IDENTITY_ENV` before the deploy that brings it.
 - Why a scope of our own instead of the built-in `organization` (Keycloak 26.8.2, from its source and documentation):
   an import creates the built-in scopes only when the file defines none, unless the realm attribute
   `CreateDefaultClientScopes` is `true`, and a file scope named like a built-in one would then exist twice. A request
