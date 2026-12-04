@@ -7,6 +7,12 @@ export type Realm = Record<string, unknown>;
 /** The realm role the services check (plan section 3). The tenant role is a group of the organization (token contract v2). */
 export const REALM_ROLES = ["platform-admin"] as const;
 
+/**
+ * The tenant roles of token contract v1. The services read the tenant role from the member's group in the organization
+ * and ignore "realm_access" for it, so a user holding one of these would only mislead whoever reads the token.
+ */
+export const RETIRED_ROLES: readonly string[] = ["tenant-admin", "trader"];
+
 /** Audience of every token for our API; the services refuse other tokens. */
 export const API_AUDIENCE = "chance";
 
@@ -84,6 +90,11 @@ function checkWebClient(web: Record<string, unknown>, problems: string[]): void 
     if (!scopes.includes(scope)) problems.push(`web: default client scope "${scope}" is missing (the services read its claims)`);
   }
   const requestable = [...scopes, ...strings(web["optionalClientScopes"])];
+  // The built-in scope has no group mapper, and Keycloak refuses "organization" next to "chance-organization:<alias>"
+  // in one request or asks the user to pick an organization.
+  if (requestable.includes("organization")) {
+    problems.push(`web: the built-in scope "organization" is not allowed (no group mapper; the web app asks for "${ORGANIZATION_SCOPE}:<alias>")`);
+  }
   // Any script on the web app's origin could ask for an offline token, and one outlives the logout and the session.
   if (requestable.includes("offline_access")) {
     problems.push('web: the scope "offline_access" is not allowed (an offline token outlives the logout and the SSO session)');
@@ -249,11 +260,33 @@ function checkUsers(realm: Realm, problems: string[]): void {
     if (list(user["credentials"]).length > 0 && !strings(user["requiredActions"]).includes("UPDATE_PASSWORD")) {
       problems.push(`user ${name}: an imported password needs the required action UPDATE_PASSWORD`);
     }
+    const retired = strings(user["realmRoles"]).filter((role) => RETIRED_ROLES.includes(role));
+    if (retired.length > 0) {
+      problems.push(`user ${name}: holds the retired realm role ${retired.join(", ")} (the tenant role is a group of the organization)`);
+    }
   }
   const platformAdmins = list(realm["users"])
     .filter(isRecord)
     .filter((user) => strings(user["realmRoles"]).includes("platform-admin"));
   if (platformAdmins.length !== 1) problems.push("exactly one platform admin is created with the realm");
+}
+
+/** Nobody gets a retired role by default, and no realm role brings one along as a composite. */
+function checkRetiredRoles(realm: Realm, problems: string[]): void {
+  const defaultRole = isRecord(realm["defaultRole"]) ? realm["defaultRole"] : {};
+  const defaultComposites = isRecord(defaultRole["composites"]) ? defaultRole["composites"] : {};
+  // "defaultRoles" is the form older exports use; an import still honours it.
+  const defaults = [...strings(defaultComposites["realm"]), ...strings(realm["defaultRoles"])];
+  for (const role of RETIRED_ROLES.filter((retired) => defaults.includes(retired))) {
+    problems.push(`realm role "${role}" is a default role (retired: nobody gets it by default)`);
+  }
+  const roles = isRecord(realm["roles"]) ? list(realm["roles"]["realm"]).filter(isRecord) : [];
+  for (const role of roles) {
+    const composites = isRecord(role["composites"]) ? strings(role["composites"]["realm"]) : [];
+    for (const retired of RETIRED_ROLES.filter((name) => composites.includes(name))) {
+      problems.push(`realm role ${String(role["name"])}: a composite that contains the retired role "${retired}"`);
+    }
+  }
 }
 
 /** Returns every problem of the realm file; an empty list means it passes. */
@@ -273,6 +306,7 @@ export function checkRealm(realm: Realm): string[] {
 
   const roles = isRecord(realm["roles"]) ? list(realm["roles"]["realm"]).filter(isRecord).map((role) => role["name"]) : [];
   for (const role of REALM_ROLES) if (!roles.includes(role)) problems.push(`realm role "${role}" is missing`);
+  checkRetiredRoles(realm, problems);
   checkOrganizationScope(realm, problems);
 
   const web = client(realm, "web");

@@ -56,6 +56,14 @@ describe("the checks catch a weakened realm", () => {
     ["short passwords", (r) => (r["passwordPolicy"] = "length(8)"), /12 characters/],
     ["long-lived tokens", (r) => (r["accessTokenLifespan"] = 3600), /15 minutes/],
     ["a missing role", (r) => (r["roles"]["realm"] = r["roles"]["realm"].filter((x: Json) => x["name"] !== "platform-admin")), /"platform-admin" is missing/],
+    ["a retired role as a default role", (r) => (r["defaultRole"] = { name: "default-roles-chance", composites: { realm: ["offline_access", "trader"] } }), /realm role "trader" is a default role/],
+    ["a retired role in the old default roles", (r) => (r["defaultRoles"] = ["tenant-admin"]), /realm role "tenant-admin" is a default role/],
+    [
+      "a composite role that contains a retired role",
+      (r) => (r["roles"]["realm"][0]["composites"] = { realm: ["tenant-admin"] }),
+      /realm role platform-admin: a composite that contains the retired role "tenant-admin"/,
+    ],
+    ["a retired role assigned to the platform admin", (r) => r["users"][1]["realmRoles"].push("tenant-admin"), /holds the retired realm role tenant-admin/],
     ["no built-in client scopes", (r) => delete r["attributes"]["CreateDefaultClientScopes"], /CreateDefaultClientScopes must be "true"/],
     ["no organization scope", (r) => (r["clientScopes"] = []), /client scope "chance-organization" is missing/],
     ["another client scope in the file", (r) => r["clientScopes"].push({ name: "organization", protocol: "openid-connect" }), /client scope organization: not allowed/],
@@ -101,6 +109,8 @@ describe("the checks catch a weakened realm", () => {
       },
       /"chance-organization" must be one of its default client scopes/,
     ],
+    ["the built-in organization scope on the web client", (r) => clientOf(r, "web")["defaultClientScopes"].push("organization"), /web: the built-in scope "organization" is not allowed/],
+    ["the built-in organization scope as an optional one", (r) => clientOf(r, "web")["optionalClientScopes"].push("organization"), /web: the built-in scope "organization" is not allowed/],
     ["no audience", (r) => (clientOf(r, "web")["protocolMappers"] = []), /audience mapper/],
     ["offline tokens for the web client", (r) => clientOf(r, "web")["optionalClientScopes"].push("offline_access"), /"offline_access" is not allowed/],
     ["offline tokens by default for the web client", (r) => clientOf(r, "web")["defaultClientScopes"].push("offline_access"), /"offline_access" is not allowed/],
@@ -157,7 +167,7 @@ describe("the checks catch a weakened realm", () => {
     ],
     [
       "a realm role on the payments account",
-      (r) => r["users"].push({ username: "service-account-payments", serviceAccountClientId: "payments", realmRoles: ["trader"] }),
+      (r) => r["users"].push({ username: "service-account-payments", serviceAccountClientId: "payments", realmRoles: ["platform-admin"] }),
       /payments: the service account holds no realm role and no admin role/,
     ],
     [

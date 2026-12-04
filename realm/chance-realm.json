@@ -30,10 +30,12 @@
         "description": "Operator of Chance: creates tenants and their first admin; sees no tenant's trading data"
       },
       {
-        "name": "tenant-admin"
+        "name": "tenant-admin",
+        "description": "Retired (token contract v2): the tenant role is the member's group /tenant-admin of the organization. No service reads this realm role and nobody is given it"
       },
       {
-        "name": "trader"
+        "name": "trader",
+        "description": "Retired (token contract v2): the tenant role is the member's group /trader of the organization. No service reads this realm role and nobody is given it"
       }
     ]
   },
