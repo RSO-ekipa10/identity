@@ -1,9 +1,11 @@
 # Defaults, safe for a local cluster; values-dev.yaml and values-prod.yaml override them. The pipeline sets
-# image.repository and image.tag (sha-<commit>) with --set-string; secrets never go into values.
+# image.repository, image.tag (sha-<commit>) and image.digest with --set-string; secrets never go into values.
 
 image:
   repository: docker.io/example/identity
   tag: latest
+  # sha256:<64 hex>; when set, the image is pulled by digest and the tag is only for people
+  digest: ""
   pullPolicy: IfNotPresent
 
 # One replica with a local cache; the Deployment replaces it with the Recreate strategy.
