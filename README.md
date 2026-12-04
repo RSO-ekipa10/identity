@@ -71,7 +71,9 @@ npm run test:integration         # builds the image and checks the realm on a re
 
 The integration tests start `compose.yaml` and check what the services rely on: the issuer and its signing keys,
 health on the management port only, the filled-in placeholders, what the `tenants` service account may and may not
-do, that the `payments` token carries the audience but no right, and the organization in a member's access token.
+do (organizations, members and their role groups, nothing else), that the `payments` token carries the audience but
+no right, and that a member's access token holds the requested organization with the member's group there, while
+the role in another organization stays out of it.
 
 ## Known limitations
 

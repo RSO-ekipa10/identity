@@ -77,6 +77,13 @@ async function createOrganization(tenants: string, tenantId: string): Promise<st
   return found[0]?.["id"] as string;
 }
 
+/** Creates one of the organization's role groups and returns its id. */
+async function createGroup(tenants: string, organizationId: string, name: string): Promise<string> {
+  const created = await api(tenants, "POST", `/organizations/${organizationId}/groups`, { name });
+  expect(created.status, name).toBe(201);
+  return created.location?.split("/").at(-1) ?? "";
+}
+
 beforeAll(async () => {
   environment = await new DockerComposeEnvironment(ROOT, "compose.yaml")
     .withBuild()
@@ -119,18 +126,21 @@ describe("the tenants service account", () => {
     expect((await api(tenants, "POST", members, userId)).status).toBe(201);
     expect((await api(tenants, "POST", members, userId)).status).toBe(409);
 
-    // A role change as the service makes it: the new realm role first, then the old one away. Taking away a role the
-    // user does not hold answers 204 as well, so a retry is harmless.
-    const mappings = `/users/${userId}/role-mappings/realm`;
-    const role = async (name: string) => (await api(tenants, "GET", `/roles/${name}`)).json as Json;
-    const held = async () => ((await api(tenants, "GET", mappings)).json as Json[]).map((mapping) => mapping["name"] as string);
-    const [trader, admin] = [await role("trader"), await role("tenant-admin")];
-    expect((await api(tenants, "POST", mappings, [trader])).status).toBe(204);
-    expect((await api(tenants, "POST", mappings, [admin])).status).toBe(204);
-    expect((await api(tenants, "DELETE", mappings, [trader])).status).toBe(204);
-    expect(await held()).toEqual(expect.arrayContaining(["tenant-admin"]));
-    expect(await held()).not.toContain("trader");
-    expect((await api(tenants, "DELETE", mappings, [trader])).status).toBe(204);
+    // The two role groups; a second one of a name answers 409, which the service takes as done.
+    const trader = await createGroup(tenants, organizationId, "trader");
+    const admin = await createGroup(tenants, organizationId, "tenant-admin");
+    expect((await api(tenants, "POST", `/organizations/${organizationId}/groups`, { name: "trader" })).status).toBe(409);
+
+    // A role change as the service makes it: into the new group first, then out of the old one. Joining twice answers
+    // 409 and leaving a group the user is not in 400, which is why the service reads the member's groups first.
+    const member = (groupId: string) => `/organizations/${organizationId}/groups/${groupId}/members/${userId}`;
+    const held = async () => ((await api(tenants, "GET", `${members}/${userId}/groups`)).json as Json[]).map((group) => group["id"] as string);
+    expect((await api(tenants, "PUT", member(trader))).status).toBe(204);
+    expect((await api(tenants, "PUT", member(trader))).status).toBe(409);
+    expect((await api(tenants, "PUT", member(admin))).status).toBe(204);
+    expect((await api(tenants, "DELETE", member(trader))).status).toBe(204);
+    expect(await held()).toEqual([admin]);
+    expect((await api(tenants, "DELETE", member(trader))).status).toBe(400);
 
     // The service never removes a member; the account may, which also tidies up.
     expect((await api(tenants, "DELETE", `${members}/${userId}`)).status).toBe(204);
@@ -191,14 +201,24 @@ describe("the payments service account", () => {
 });
 
 describe("a member's access token", () => {
-  it("carries the tenant, the role and the audience chance", async () => {
+  it("carries the tenant, the member's group there and the audience chance", async () => {
     const admin = await masterToken();
     const tenants = await tenantsToken();
     const tenantId = randomUUID();
+    const otherTenant = randomUUID();
     const username = `trader-${tenantId.slice(0, 8)}`;
     const userId = await createUser(admin, username);
-    const organizationId = await createOrganization(tenants, tenantId);
-    await api(tenants, "POST", `/organizations/${organizationId}/members`, userId);
+    // A trader in one organization and the admin of another: the role of the second must not reach a token for the
+    // first, which is what a realm role would do.
+    for (const [tenant, group] of [
+      [tenantId, "trader"],
+      [otherTenant, "tenant-admin"],
+    ] as const) {
+      const organizationId = await createOrganization(tenants, tenant);
+      expect((await api(tenants, "POST", `/organizations/${organizationId}/members`, userId)).status).toBe(201);
+      const groupId = await createGroup(tenants, organizationId, group);
+      expect((await api(tenants, "PUT", `/organizations/${organizationId}/groups/${groupId}/members/${userId}`)).status).toBe(204);
+    }
 
     // The web client allows the browser login only, so the test signs in through a client of its own with a password
     // login and the web client's scopes and audience mapper.
@@ -215,22 +235,26 @@ describe("a member's access token", () => {
     });
     expect(client.status).toBe(201);
 
-    const token = claims(
-      await tokenFor("chance", {
-        grant_type: "password",
-        client_id: clientId,
-        username,
-        password: "Integration-test-1",
-        scope: `openid chance-organization:${tenantId}`,
-      }),
-    );
+    const tokenIn = async (alias: string): Promise<Json> =>
+      claims(
+        await tokenFor("chance", {
+          grant_type: "password",
+          client_id: clientId,
+          username,
+          password: "Integration-test-1",
+          scope: `openid chance-organization:${alias}`,
+        }),
+      );
 
+    const token = await tokenIn(tenantId);
     expect(token["iss"]).toBe(`${BASE}/realms/chance`);
     expect(token["sub"]).toBe(userId);
     expect([token["aud"]].flat()).toContain("chance");
-    // The requested organization and no other; no tenant role among the realm roles.
-    expect(Object.keys(token["organization"] as Json)).toEqual([tenantId]);
+    // The requested organization and no other, with the member's group there; no tenant role among the realm roles.
+    expect(token["organization"]).toEqual({ [tenantId]: { groups: ["/trader"] } });
     const realmRoles = (token["realm_access"]?.["roles"] ?? []) as string[];
     for (const role of ["trader", "tenant-admin", "platform-admin"]) expect(realmRoles).not.toContain(role);
+
+    expect((await tokenIn(otherTenant))["organization"]).toEqual({ [otherTenant]: { groups: ["/tenant-admin"] } });
   });
 });
