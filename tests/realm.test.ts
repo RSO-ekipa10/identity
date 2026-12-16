@@ -1,4 +1,6 @@
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { REALM_PLACEHOLDERS, SMTP_SETTINGS, TOKEN_CLIENTS, checkRealm, placeholdersIn } from "../src/realm-check.js";
 import type { Realm } from "../src/realm-check.js";
@@ -322,6 +324,59 @@ describe("the image", () => {
       expect(notInConfigMap, name).toContain(name);
       expect(read("helm/values.yaml"), name).toContain(name);
     }
+  });
+
+  describe("its entrypoint checks the mail settings before Keycloak starts", () => {
+    const script = fileURLToPath(new URL("../docker-entrypoint.sh", import.meta.url));
+    const start = (env: NodeJS.ProcessEnv) => spawnSync("bash", [script], { env, encoding: "utf8" });
+    // Past every check the script execs Keycloak, which this machine does not have: bash answers 127.
+    const STARTED = 127;
+    const names = [...(/^required=\(\n([^)]*)\)/m.exec(read("docker-entrypoint.sh"))?.[1] ?? "").matchAll(/\S+/g)].map(([name]) => name);
+    const relay = (): NodeJS.ProcessEnv => ({
+      PATH: process.env["PATH"],
+      ...Object.fromEntries(names.map((name) => [name, "set"])),
+      SMTP_PORT: "587",
+      SMTP_FROM: "no-reply@chance.example",
+      SMTP_SSL: "false",
+      SMTP_STARTTLS: "true",
+      SMTP_AUTH: "true",
+    });
+
+    it("reads the settings it requires from one list", () => {
+      expect(names).toEqual(expect.arrayContaining(REALM_PLACEHOLDERS));
+      expect(names).toContain("KC_HOSTNAME");
+    });
+
+    it.each<[string, NodeJS.ProcessEnv]>([
+      ["a relay with a login over STARTTLS", {}],
+      ["a relay with a login over TLS", { SMTP_PORT: "465", SMTP_SSL: "true", SMTP_STARTTLS: "false" }],
+      ["the local mail catcher, plain and without a login", { SMTP_PORT: "1025", SMTP_FROM: "no-reply@chance.localhost", SMTP_STARTTLS: "false", SMTP_AUTH: "false" }],
+      ["the highest port", { SMTP_PORT: "65535" }],
+    ])("starts with %s", (_name, change) => {
+      const result = start({ ...relay(), ...change });
+      expect(result.status, result.stderr).toBe(STARTED);
+    });
+
+    it.each<[string, NodeJS.ProcessEnv, RegExp]>([
+      ["an empty host", { SMTP_HOST: "" }, /^identity: missing settings: SMTP_HOST$/m],
+      ["no password, even where no login is sent", { SMTP_AUTH: "false", SMTP_STARTTLS: "false", SMTP_PASSWORD: undefined }, /^identity: missing settings: SMTP_PASSWORD$/m],
+      ["two missing settings, both named", { SMTP_USER: "", SMTP_PASSWORD: "" }, /^identity: missing settings: SMTP_USER SMTP_PASSWORD$/m],
+      ["yes for a switch", { SMTP_STARTTLS: "yes" }, /^identity: SMTP_STARTTLS must be true or false$/m],
+      ["TRUE for a switch", { SMTP_AUTH: "TRUE" }, /^identity: SMTP_AUTH must be true or false$/m],
+      ["a service name as the port", { SMTP_PORT: "smtp" }, /^identity: SMTP_PORT must be a port from 1 to 65535$/m],
+      ["port 0", { SMTP_PORT: "0" }, /SMTP_PORT must be a port/],
+      ["port 65536", { SMTP_PORT: "65536" }, /SMTP_PORT must be a port/],
+      ["a name as the sender", { SMTP_FROM: "Chance" }, /^identity: SMTP_FROM must be an address alone/m],
+      ["a sender without a domain", { SMTP_FROM: "no-reply@" }, /SMTP_FROM must be an address alone/],
+      ["a sender with a display name", { SMTP_FROM: "Chance <no-reply@chance.example>" }, /SMTP_FROM must be an address alone/],
+      ["a login over a plain connection", { SMTP_STARTTLS: "false" }, /^identity: SMTP_AUTH=true needs SMTP_SSL=true or SMTP_STARTTLS=true$/m],
+      ["TLS and STARTTLS at once", { SMTP_SSL: "true" }, /^identity: SMTP_SSL and SMTP_STARTTLS are both true: choose one$/m],
+    ])("refuses %s", (_name, change, message) => {
+      const result = start({ ...relay(), ...change });
+      expect(result.status).toBe(64);
+      expect(result.stderr).toMatch(message);
+      expect(result.stdout).toBe("");
+    });
   });
 
   it("pins the Keycloak base image by digest and imports the realm on start", () => {
