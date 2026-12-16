@@ -9,6 +9,10 @@ env:
   KC_HOSTNAME: ""
   CHANCE_WEB_URL: ""
   KC_LOG_CONSOLE_OUTPUT: json
+  # Set when the mail relay is chosen; port, STARTTLS and the login switch come from values.yaml, the login itself
+  # from the Secret identity-env (SMTP_USER, SMTP_PASSWORD).
+  SMTP_HOST: ""
+  SMTP_FROM: ""
 
 resources:
   requests:

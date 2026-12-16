@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { REALM_PLACEHOLDERS, TOKEN_CLIENTS, checkRealm, placeholdersIn } from "../src/realm-check.js";
+import { REALM_PLACEHOLDERS, SMTP_SETTINGS, TOKEN_CLIENTS, checkRealm, placeholdersIn } from "../src/realm-check.js";
 import type { Realm } from "../src/realm-check.js";
 
 const read = (file: string): string => readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
@@ -205,6 +205,7 @@ describe("the checks catch a weakened realm", () => {
     ["a second platform admin", (r) => r["users"].push({ username: "x", realmRoles: ["platform-admin"] }), /exactly one platform admin/],
     ["an undocumented placeholder", (r) => (r["displayName"] = "${SOMETHING_NEW}"), /SOMETHING_NEW is not in REALM_PLACEHOLDERS/],
     ["a missing web client", (r) => (r["clients"] = r["clients"].filter((c: Json) => c["clientId"] !== "web")), /client "web" is missing/],
+    ["a missing tenants client", (r) => (r["clients"] = r["clients"].filter((c: Json) => c["clientId"] !== "tenants")), /client "tenants" is missing/],
   ];
 
   it.each(cases)("%s", (_name, change, expected) => {
@@ -258,6 +259,51 @@ describe("the service accounts that only get tokens", () => {
 
   it.each(accounts.map(([id]) => id))("%s is missing", (id) => {
     expect(mutated((r) => (r["clients"] = r["clients"].filter((c: Json) => c["clientId"] !== id)))).toContain(`client "${id}" is missing`);
+  });
+});
+
+describe("e-mail verification", () => {
+  const smtp = (r: Json): Json => r["smtpServer"];
+
+  it("is on, and the mail server takes every setting from the environment", () => {
+    const r: Json = realm();
+    expect(r["verifyEmail"]).toBe(true);
+    for (const [key, setting] of Object.entries(SMTP_SETTINGS)) {
+      expect(smtp(r)[key], key).toBe(`\${${setting}}`);
+      expect(REALM_PLACEHOLDERS, setting).toContain(setting);
+    }
+    expect(Object.keys(smtp(r)).sort()).toEqual([...Object.keys(SMTP_SETTINGS), "fromDisplayName"].sort());
+    expect(smtp(r)["fromDisplayName"]).toBe("Chance");
+  });
+
+  const weakened: [string, (r: Json) => void, RegExp][] = [
+    ["verification switched off", (r) => (r["verifyEmail"] = false), /^verifyEmail must be true/],
+    ["verification left out", (r) => delete r["verifyEmail"], /^verifyEmail must be true/],
+    ["verification as the string \"true\"", (r) => (r["verifyEmail"] = "true"), /^verifyEmail must be true/],
+    ["no mail server", (r) => delete r["smtpServer"], /^smtpServer is missing/],
+    ["a mail server that is a string", (r) => (r["smtpServer"] = "${SMTP_HOST}"), /^smtpServer is missing/],
+    ["a host written into the file", (r) => (smtp(r)["host"] = "smtp.example.com"), /^smtpServer\.host must be the placeholder \$\{SMTP_HOST\} \(a literal/],
+    ["a login written into the file", (r) => (smtp(r)["user"] = "mailer"), /^smtpServer\.user must be the placeholder \$\{SMTP_USER\} \(a literal/],
+    ["a password written into the file", (r) => (smtp(r)["password"] = "hunter2hunter2"), /^smtpServer\.password must be the placeholder \$\{SMTP_PASSWORD\} \(a literal/],
+    ["no password key", (r) => delete smtp(r)["password"], /^smtpServer\.password must be the placeholder \$\{SMTP_PASSWORD\}$/],
+    ["the login's setting as the password", (r) => (smtp(r)["password"] = "${SMTP_USER}"), /^smtpServer\.password must be the placeholder \$\{SMTP_PASSWORD\}$/],
+    ["a fixed sender", (r) => (smtp(r)["from"] = "no-reply@example.com"), /^smtpServer\.from must be the placeholder \$\{SMTP_FROM\}$/],
+    ["a fixed port", (r) => (smtp(r)["port"] = "587"), /^smtpServer\.port must be the placeholder \$\{SMTP_PORT\}$/],
+    ["TLS fixed off", (r) => (smtp(r)["ssl"] = "false"), /^smtpServer\.ssl must be the placeholder \$\{SMTP_SSL\}$/],
+    ["STARTTLS fixed on", (r) => (smtp(r)["starttls"] = "true"), /^smtpServer\.starttls must be the placeholder \$\{SMTP_STARTTLS\}$/],
+    ["the login fixed off", (r) => (smtp(r)["auth"] = "false"), /^smtpServer\.auth must be the placeholder \$\{SMTP_AUTH\}$/],
+    ["a token login with its secret", (r) => Object.assign(smtp(r), { authType: "token", authTokenClientSecret: "s3cret" }), /^smtpServer\.authTokenClientSecret is not allowed/],
+    ["mails written to the server log", (r) => (smtp(r)["debug"] = "true"), /^smtpServer\.debug is not allowed/],
+    ["another key, even with a placeholder", (r) => (smtp(r)["replyTo"] = "${SMTP_FROM}"), /^smtpServer\.replyTo is not allowed \(only host, .*fromDisplayName\)$/],
+  ];
+
+  it.each(weakened)("the check refuses %s", (_name, change, expected) => {
+    const problems = mutated(change);
+    expect(problems.some((problem) => expected.test(problem)), problems.join("\n")).toBe(true);
+  });
+
+  it("calls a literal host a leak, another setting's placeholder only wrong", () => {
+    expect(mutated((r) => (smtp(r)["host"] = "${SMTP_FROM}"))).toContain("smtpServer.host must be the placeholder ${SMTP_HOST}");
   });
 });
 

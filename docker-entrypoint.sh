@@ -3,6 +3,8 @@
 # otherwise be imported as the literal text "${NAME}", e.g. as a client secret or a password.
 set -euo pipefail
 
+# The mail login is required like the rest, also where the server takes none (SMTP_AUTH=false ignores it): left empty
+# against a real relay, Keycloak would start, look healthy and fail at the first verification mail.
 required=(
   KC_DB_URL
   KC_DB_USERNAME
@@ -18,6 +20,14 @@ required=(
   TENANTS_MARKETS_CLIENT_SECRET
   PLATFORM_ADMIN_USERNAME
   PLATFORM_ADMIN_PASSWORD
+  SMTP_HOST
+  SMTP_PORT
+  SMTP_FROM
+  SMTP_SSL
+  SMTP_STARTTLS
+  SMTP_AUTH
+  SMTP_USER
+  SMTP_PASSWORD
 )
 
 missing=()

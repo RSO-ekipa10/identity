@@ -2,6 +2,7 @@
 #   docker compose up -d --build
 # Realm "chance": http://localhost:8081/realms/chance, the issuer the tenants service expects when it runs locally.
 # Admin console: http://localhost:8081/admin. Health (management port): http://localhost:9001/health/ready.
+# Mails Keycloak sends (the verification mail of a sign-up): http://localhost:8025, kept by Mailpit.
 # Every password and secret here is for local development only; the real ones are in the Secret identity-env.
 name: chance-identity
 
@@ -26,6 +27,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      mailpit:
+        condition: service_started
     environment:
       KC_DB_URL: jdbc:postgresql://postgres:5432/keycloak
       KC_DB_USERNAME: keycloak
@@ -41,6 +44,16 @@ services:
       TENANTS_MARKETS_CLIENT_SECRET: tenants-markets-local-secret # hooks:allow local development only
       PLATFORM_ADMIN_USERNAME: platform-admin
       PLATFORM_ADMIN_PASSWORD: platform-admin-local # hooks:allow local development only
+      # Plain SMTP to the mail catcher below, inside the compose network: no TLS, no login. The login is still set,
+      # because the entrypoint wants every setting; with SMTP_AUTH "false" Keycloak never sends it.
+      SMTP_HOST: mailpit
+      SMTP_PORT: "1025"
+      SMTP_FROM: no-reply@chance.localhost
+      SMTP_SSL: "false"
+      SMTP_STARTTLS: "false"
+      SMTP_AUTH: "false"
+      SMTP_USER: mailpit-local # hooks:allow local development only
+      SMTP_PASSWORD: mailpit-local-unused # hooks:allow local development only
       JAVA_OPTS_KC_HEAP: -XX:MaxRAMPercentage=70
     # Hardened as in the cluster: a read-only file system with writable temporary folders only.
     read_only: true
@@ -51,6 +64,14 @@ services:
     ports:
       - "127.0.0.1:8081:8080"
       - "127.0.0.1:9001:9000"
+
+  # Catches every mail instead of delivering it, so a sign-up on this machine reaches nobody. SMTP on 1025 only inside
+  # the compose network; the mails live in the container and go with it.
+  mailpit:
+    image: axllent/mailpit:v1.32.0@sha256:0790692be935ea4420d085694f7985b1f692ca6a8771ab0e0bd8ba75ac180498
+    mem_limit: 128m
+    ports:
+      - "127.0.0.1:8025:8025"
 
 volumes:
   postgres-data:
