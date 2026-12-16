@@ -379,6 +379,35 @@ describe("the image", () => {
     });
   });
 
+  it("serves Prometheus metrics on the management port only: built in, annotated, admitted for monitoring, not in the Service", () => {
+    const dockerfile = read("Dockerfile");
+    // Once per stage: the runtime stage has to repeat what the build stage baked in.
+    for (const option of ["KC_METRICS_ENABLED=true", "KC_HTTP_METRICS_HISTOGRAMS_ENABLED=true"]) {
+      expect(dockerfile.split(option), option).toHaveLength(3);
+    }
+    const deployment = read("helm/templates/deployment.yaml");
+    expect(deployment).toMatch(/^\s+prometheus\.io\/scrape: "true"$/m);
+    expect(deployment).toMatch(/^\s+prometheus\.io\/port: "9000"$/m);
+    expect(deployment).toMatch(/^\s+prometheus\.io\/path: \/metrics$/m);
+    expect(deployment).toMatch(/- name: management\n\s+containerPort: 9000\n/);
+
+    const policy = read("helm/templates/networkpolicy.yaml");
+    const rules = policy.split(/^ {4}- from:$/m).slice(1);
+    expect(rules).toHaveLength(2);
+    expect(rules[0]).toMatch(/- port: http\n/);
+    expect(rules[0]).not.toMatch(/management/);
+    expect(rules[1]).toMatch(/kubernetes\.io\/metadata\.name: \{\{ \.Values\.networkPolicy\.metrics\.namespace \| quote \}\}/);
+    expect(rules[1]).toMatch(/- port: management\n/);
+    expect(rules[1]).not.toMatch(/podSelector|- port: http/);
+    expect(read("helm/values.yaml")).toMatch(/^ {2}metrics:\n {4}namespace: monitoring$/m);
+
+    expect(read("helm/templates/service.yaml").match(/^\s+- name: \S+$/gm)).toEqual(["    - name: http"]);
+    const schema = JSON.parse(read("helm/values.schema.json")) as Json;
+    const taken = new RegExp(schema["properties"]["podAnnotations"]["propertyNames"]["not"]["pattern"] as string);
+    expect(taken.test("prometheus.io/port")).toBe(true);
+    expect(taken.test("example.com/team")).toBe(false);
+  });
+
   it("pins the Keycloak base image by digest and imports the realm on start", () => {
     const dockerfile = read("Dockerfile");
     const bases = [...dockerfile.matchAll(/^FROM (\S+)/gm)].map((match) => match[1] ?? "");

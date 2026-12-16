@@ -17,6 +17,11 @@ spec:
       labels:
         {{- include "identity.selectorLabels" . | nindent 8 }}
       annotations:
+        # Keycloak's own metrics, on the management port of the Pod: no Service lists that port, so Prometheus finds
+        # the Pod by these.
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9000"
+        prometheus.io/path: /metrics
         # Environment is read at start only, so a ConfigMap change has to restart the Pod.
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
         {{- with .Values.podAnnotations }}

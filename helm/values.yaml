@@ -11,9 +11,12 @@ image:
 # One replica with a local cache; the Deployment replaces it with the Recreate strategy.
 replicaCount: 1
 
+# The HTTP port only. Health and /metrics are on the Pod's management port 9000, fixed in the image, which no Service
+# and no gateway route reaches.
 service:
   port: 8080
 
+# More Pod annotations. The prometheus.io/* ones belong to the chart and are refused here.
 podAnnotations: {}
 
 # Secret settings come from this Secret (the pipeline creates it from the organization secret IDENTITY_ENV):
@@ -78,6 +81,9 @@ networkPolicy:
   # oauth2-proxy of the gateway chart: it checks tokens against the realm's signing keys
   tokenCheckPodLabels:
     app.kubernetes.io/name: oauth2-proxy
+  # where Prometheus runs (matched by the label kubernetes.io/metadata.name); admitted to the management port only
+  metrics:
+    namespace: monitoring
 
 smokeTest:
   image: docker.io/library/busybox:1.38.0@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4
