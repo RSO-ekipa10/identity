@@ -18,6 +18,7 @@ get service tokens of their own without admin rights, which the other services a
 | [`docker-entrypoint.sh`](docker-entrypoint.sh) | Refuses to start while a setting is missing, so no placeholder can stay in the realm |
 | [`src/realm-check.ts`](src/realm-check.ts) | Static checks of the realm file, run by the unit tests |
 | [`helm/`](helm/) | Chart with dev and prod values and a `helm test` smoke test |
+| [`compose.yaml`](compose.yaml) | Keycloak with its PostgreSQL and a mail catcher (Mailpit), for a development machine and the integration tests |
 
 ## The realm
 
@@ -33,6 +34,7 @@ get service tokens of their own without admin rights, which the other services a
 | Client `market-maker`, client `markets` | Confidential service accounts like `payments`: client credentials only, no admin role, no `kc-admin-api`, scopes `basic` and `roles`, an audience mapper for `chance`. Their tokens call trading's internal API (the bot's book and offers; funding a market) |
 | Client `tenants-markets` | Confidential service account like `payments`, used by the tenants service only for its calls to the admission endpoint of markets: audience `chance`, no Admin REST API access. The client `tenants` holds the admin roles and carries no audience mapper, so no service accepts its token |
 | Token mappers | `web`, `payments`, `market-maker`, `markets` and `tenants-markets` hold exactly one protocol mapper, the audience mapper for `chance` (access token, no client audience); `tenants` holds none; the scope `chance-organization` holds exactly the two organization mappers. A hardcoded role or claim mapper could write `platform-admin` or an organization into a token, so the realm check refuses every other mapper, and any audience mapper on a client whose service account holds admin roles |
+| Sign-up and e-mail verification | Anyone may register on Keycloak's page (`registrationAllowed`); a client opens the form directly with `prompt=create`. `verifyEmail` is on: the form asks for no password, Keycloak mails the new address a link and asks for the password once the link was followed, and the token's `email_verified` is `true` only from then on. The tenants service lets only a verified address create an organization. The mail server is the realm's `smtpServer`; its host, port, sender, encryption and login are `${SMTP_...}` placeholders, and the realm check refuses a literal one and any further key |
 | Security | TLS required for external requests, brute-force protection, passwords of at least 12 characters, access tokens valid for 5 minutes, refresh tokens used once |
 
 The realm check accepts no client beyond the ones in this table: one nobody reviewed could hold any flow, scope or
@@ -57,6 +59,16 @@ the chart's ConfigMap and the secret ones from the Secret `identity-env` (organi
 | `TENANTS_MARKETS_CLIENT_SECRET` | **yes** | Secret of the client `tenants-markets` (the same value as the tenants service's `MARKETS_ADMISSION_CLIENT_SECRET`) |
 | `PLATFORM_ADMIN_USERNAME` | no | User name of the first platform admin |
 | `PLATFORM_ADMIN_PASSWORD` | **yes** | Its temporary password; the first login asks for a new one |
+| `SMTP_HOST` | no | Host of the mail relay that sends the verification mails (`mailpit` locally). Empty in the chart until a relay is chosen, so Keycloak does not start |
+| `SMTP_PORT` | no | Its port: `587` with STARTTLS, `465` with TLS, `1025` for the local Mailpit |
+| `SMTP_FROM` | no | Sender of the mails: the address alone, such as `no-reply@example.com`, on a domain the relay may send for (the display name `Chance` is fixed in the realm). Empty in the chart like the host |
+| `SMTP_SSL`, `SMTP_STARTTLS` | no | `true` or `false`: TLS from the first byte, or STARTTLS after connecting; never both |
+| `SMTP_AUTH` | no | `true` or `false`: log in at the relay. `true` needs one of the two above, so the password never travels in plain text |
+| `SMTP_USER`, `SMTP_PASSWORD` | **yes** | The relay's login. Required everywhere, also where `SMTP_AUTH` is `false` and Keycloak sends none (any value then) |
+
+The entrypoint also refuses mail settings that Keycloak would accept at start and fail on at the first mail: a switch
+that is not exactly `true` or `false`, a port outside 1-65535, a sender that is not a bare address, a login without
+TLS or STARTTLS, and both of them at once.
 
 ## Run locally
 
@@ -64,6 +76,10 @@ the chart's ConfigMap and the secret ones from the Secret `identity-env` (organi
 docker compose up -d --build     # Keycloak at http://localhost:8081 (admin console /admin), health at :9001
 docker compose down -v           # stop it and delete its data
 ```
+
+Mails go to Mailpit instead of a real mailbox: after a sign-up at
+`http://localhost:8081/realms/chance/account`, the verification mail is at http://localhost:8025. Nothing leaves the
+machine, and the mails are gone with the container.
 
 The values in `compose.yaml` are for this machine only. The tenants service's local defaults
 (`AUTH_ISSUER=http://localhost:8081/realms/chance`, audience `chance`) match this setup, so it verifies the tokens of
@@ -81,9 +97,33 @@ npm run test:integration         # builds the image and checks the realm on a re
 The integration tests start `compose.yaml` and check what the services rely on: the issuer and its signing keys,
 health on the management port only, the filled-in placeholders, what the `tenants` service account may and may not
 do (organizations, members and their role groups, nothing else) and that its token lacks the audience `chance`, that
+a person who signs up through Keycloak's form gets the verification mail (read back from Mailpit) and has neither a
+verified address nor a password until its link, that
 the tokens of `payments`, `markets`, `market-maker` and `tenants-markets` carry the audience but no right, and that a
 member's access token holds the requested organization with the member's group there, while the role in another
 organization stays out of it.
+
+## A realm imported before e-mail verification
+
+The realm file is imported only into an empty database. A Keycloak whose realm is older keeps it as it was: no
+verification mails, and the `SMTP_...` settings are never read. Locally, `docker compose down -v` and a new start
+import the current file. Where the data must stay, turn it on once: in the admin console (*Realm settings → Email*,
+then *Login → Verify email*), or with `kcadm.sh` in a shell inside the container, which has the settings in its
+environment already:
+
+```bash
+kcadm=/opt/keycloak/bin/kcadm.sh
+cfg=(--config /tmp/kcadm.config)        # the home folder is read-only
+$kcadm config credentials "${cfg[@]}" --server http://localhost:8080 --realm master --user <admin>   # asks for the password
+$kcadm update realms/chance "${cfg[@]}" -s verifyEmail=true \
+  -s "smtpServer.host=$SMTP_HOST" -s "smtpServer.port=$SMTP_PORT" -s "smtpServer.from=$SMTP_FROM" \
+  -s smtpServer.fromDisplayName=Chance -s "smtpServer.ssl=$SMTP_SSL" -s "smtpServer.starttls=$SMTP_STARTTLS" \
+  -s "smtpServer.auth=$SMTP_AUTH" -s "smtpServer.user=$SMTP_USER" -s "smtpServer.password=$SMTP_PASSWORD"
+$kcadm get realms/chance "${cfg[@]}" --fields 'verifyEmail,smtpServer(*)'   # plain smtpServer prints an empty object
+rm /tmp/kcadm.config
+```
+
+Accounts from before stay unverified; Keycloak asks each for the mail link at its next login.
 
 ## Known limitations
 
@@ -91,6 +131,8 @@ organization stays out of it.
   admin roles excepted). The tenants service sets no realm role at all, it only moves members between the groups of
   an organization, and it is the only holder of that secret; fine-grained admin permissions (version 2) could take the
   realm roles out of its reach.
+- The verification mail has Keycloak's default wording: it does not tell a person who never signed up to leave the
+  link alone.
 - One replica only (local cache). A second one needs the distributed cache and a load-balancer-friendly setup.
 
 ## Delivery
@@ -106,6 +148,8 @@ smoke test (Keycloak ready, the realm imported) and the rollback on failure is s
   account is given a role that way.
 - `oidc-audience-mapper` can add an audience in two ways (`included.custom.audience` and `included.client.audience`):
   the realm check requires the first and rejects the second.
+- `smtpServer` is a map of strings in Keycloak, so the port and the three switches are placeholders like the rest; a
+  key the realm check does not list (`debug`, `authTokenClientSecret`, `replyTo`, ...) fails the check.
 - Every client secret is a required setting: a new one stops Keycloak at start (exit 64) until the Secret
   `identity-env` holds it, so it goes into the organization secret `IDENTITY_ENV` before the deploy that brings it.
 - Why a scope of our own instead of the built-in `organization` (Keycloak 26.8.2, from its source and documentation):
