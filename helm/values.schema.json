@@ -51,12 +51,31 @@
             "MARKET_MAKER_CLIENT_SECRET",
             "MARKETS_CLIENT_SECRET",
             "TENANTS_MARKETS_CLIENT_SECRET",
-            "PLATFORM_ADMIN_PASSWORD"
+            "PLATFORM_ADMIN_PASSWORD",
+            "SMTP_USER",
+            "SMTP_PASSWORD"
           ]
         }
       },
+      "properties": {
+        "SMTP_PORT": { "type": "string", "pattern": "^[0-9]{1,5}$" },
+        "SMTP_SSL": { "$ref": "#/definitions/switch" },
+        "SMTP_STARTTLS": { "$ref": "#/definitions/switch" },
+        "SMTP_AUTH": { "$ref": "#/definitions/switch" }
+      },
       "additionalProperties": { "type": "string" },
-      "required": ["KC_DB_URL", "KC_HOSTNAME", "CHANCE_WEB_URL", "PLATFORM_ADMIN_USERNAME"]
+      "required": [
+        "KC_DB_URL",
+        "KC_HOSTNAME",
+        "CHANCE_WEB_URL",
+        "PLATFORM_ADMIN_USERNAME",
+        "SMTP_HOST",
+        "SMTP_PORT",
+        "SMTP_FROM",
+        "SMTP_SSL",
+        "SMTP_STARTTLS",
+        "SMTP_AUTH"
+      ]
     },
     "resources": { "type": "object" },
     "probes": {
@@ -95,6 +114,11 @@
       "description": "matchLabels of a NetworkPolicy peer; never empty, which would select every Pod",
       "minProperties": 1,
       "additionalProperties": { "type": "string" }
+    },
+    "switch": {
+      "type": "string",
+      "description": "Keycloak reads only the string \"true\" as on; anything else is off without a word",
+      "enum": ["true", "false"]
     },
     "probe": {
       "type": "object",

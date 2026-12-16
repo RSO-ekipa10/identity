@@ -40,6 +40,26 @@ export const TOKEN_CLIENTS: Readonly<Record<string, string>> = {
 /** Every client the realm file may define: the web app, the tenants account and the token clients. */
 export const REALM_CLIENTS: readonly string[] = ["web", "tenants", ...Object.keys(TOKEN_CLIENTS)];
 
+/**
+ * The mail server of the verification mails: the keys of the realm's "smtpServer" that differ between a local mail
+ * catcher (plain SMTP, no login) and a real relay, each with the setting it reads. Keycloak takes only the string
+ * "true" as on for ssl, starttls and auth.
+ */
+export const SMTP_SETTINGS: Readonly<Record<string, string>> = {
+  host: "SMTP_HOST",
+  port: "SMTP_PORT",
+  from: "SMTP_FROM",
+  ssl: "SMTP_SSL",
+  starttls: "SMTP_STARTTLS",
+  auth: "SMTP_AUTH",
+  user: "SMTP_USER",
+  password: "SMTP_PASSWORD",
+};
+/** The same for every mail server, so written into the file. */
+const SMTP_FIXED_KEYS = ["fromDisplayName"];
+/** A literal here would be a relay's address or login in a tracked file. */
+const SMTP_PRIVATE_KEYS = ["host", "user", "password"];
+
 /** Settings the realm file reads from the environment; docker-entrypoint.sh refuses to start without them. */
 export const REALM_PLACEHOLDERS = [
   "CHANCE_WEB_URL",
@@ -50,6 +70,7 @@ export const REALM_PLACEHOLDERS = [
   "TENANTS_MARKETS_CLIENT_SECRET",
   "PLATFORM_ADMIN_USERNAME",
   "PLATFORM_ADMIN_PASSWORD",
+  ...Object.values(SMTP_SETTINGS),
 ];
 
 const PLACEHOLDER = /\$\{([A-Z][A-Z0-9_]*)\}/g;
@@ -238,8 +259,8 @@ function checkTenantsClient(tenants: Record<string, unknown>, realm: Realm, prob
 
 /**
  * A service account that only gets tokens and sends them to another service (payments, markets and the market maker
- * call trading, tenants calls markets). It holds no role of any kind and no admin scope, so the Admin REST API refuses its token, and carries
- * no profile data.
+ * call trading, tenants calls markets). It holds no role of any kind and no admin scope, so the Admin REST API refuses
+ * its token, and carries no profile data.
  */
 function checkTokenClient(name: string, secretSetting: string, account: Record<string, unknown>, realm: Realm, problems: string[]): void {
   checkServiceAccount(name, secretSetting, account, problems);
@@ -315,6 +336,33 @@ function checkAdminClientsCarryNoAudience(realm: Realm, problems: string[]): voi
   }
 }
 
+/**
+ * Anyone may register with any address, so an address counts only after its owner followed the mailed link: verifyEmail
+ * on, and a mail server whose host, port, sender, encryption and login all come from the environment.
+ */
+function checkEmailVerification(realm: Realm, problems: string[]): void {
+  if (realm["verifyEmail"] !== true) {
+    problems.push("verifyEmail must be true (a self-registered address counts only after its owner followed the mailed link)");
+  }
+  const smtp = realm["smtpServer"];
+  if (!isRecord(smtp)) {
+    problems.push("smtpServer is missing (verifyEmail has no server to send its mail through)");
+    return;
+  }
+  for (const [key, setting] of Object.entries(SMTP_SETTINGS)) {
+    const expected = `\${${setting}}`;
+    if (smtp[key] === expected) continue;
+    const literal = SMTP_PRIVATE_KEYS.includes(key) && smtp[key] !== undefined && !isPlaceholder(smtp[key]);
+    problems.push(`smtpServer.${key} must be the placeholder ${expected}${literal ? " (a literal puts the relay's address or login into a tracked file)" : ""}`);
+  }
+  // Keycloak reads more keys than these: authTokenClientSecret would be a secret in the file, and debug writes every
+  // mail, its link included, into the server log.
+  const known = [...Object.keys(SMTP_SETTINGS), ...SMTP_FIXED_KEYS];
+  for (const key of Object.keys(smtp).filter((name) => !known.includes(name))) {
+    problems.push(`smtpServer.${key} is not allowed (only ${known.join(", ")})`);
+  }
+}
+
 /** Returns every problem of the realm file; an empty list means it passes. */
 export function checkRealm(realm: Realm): string[] {
   const problems: string[] = [];
@@ -357,6 +405,7 @@ export function checkRealm(realm: Realm): string[] {
   }
   checkUsers(realm, problems);
   checkAdminClientsCarryNoAudience(realm, problems);
+  checkEmailVerification(realm, problems);
 
   const used = placeholdersIn(realm);
   for (const name of used) if (!REALM_PLACEHOLDERS.includes(name)) problems.push(`placeholder ${name} is not in REALM_PLACEHOLDERS`);

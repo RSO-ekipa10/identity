@@ -17,10 +17,10 @@ service:
 podAnnotations: {}
 
 # Secret settings come from this Secret (the pipeline creates it from the organization secret IDENTITY_ENV):
-# KC_DB_USERNAME, KC_DB_PASSWORD, KC_BOOTSTRAP_ADMIN_USERNAME, KC_BOOTSTRAP_ADMIN_PASSWORD, PLATFORM_ADMIN_PASSWORD and
+# KC_DB_USERNAME, KC_DB_PASSWORD, KC_BOOTSTRAP_ADMIN_USERNAME, KC_BOOTSTRAP_ADMIN_PASSWORD, PLATFORM_ADMIN_PASSWORD,
 # the client secrets TENANTS_CLIENT_SECRET, PAYMENTS_CLIENT_SECRET, MARKET_MAKER_CLIENT_SECRET, MARKETS_CLIENT_SECRET
-# and TENANTS_MARKETS_CLIENT_SECRET. Keycloak does not start while one of them is missing. The Deployment lists this Secret after
-# the ConfigMap in envFrom, so its values win.
+# and TENANTS_MARKETS_CLIENT_SECRET, and the mail relay's login SMTP_USER and SMTP_PASSWORD. Keycloak does not start
+# while one of them is missing. The Deployment lists this Secret after the ConfigMap in envFrom, so its values win.
 existingSecret: identity-env
 
 # Non-secret settings, rendered into a ConfigMap (every value a string).
@@ -35,6 +35,16 @@ env:
   KC_LOG_LEVEL: info
   # Heap as a share of the container's memory limit.
   JAVA_OPTS_KC_HEAP: -XX:MaxRAMPercentage=70
+  # The relay for the verification mails. Which one is decided at deploy, so the host and the sender stay empty and
+  # Keycloak refuses to start until both are set.
+  SMTP_HOST: ""
+  # 587 goes with STARTTLS, 465 with SMTP_SSL "true"
+  SMTP_PORT: "587"
+  # the address alone, on a domain the relay may send for
+  SMTP_FROM: ""
+  SMTP_SSL: "false"
+  SMTP_STARTTLS: "true"
+  SMTP_AUTH: "true"
 
 resources:
   requests:

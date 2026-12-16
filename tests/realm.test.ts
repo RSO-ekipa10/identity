@@ -1,6 +1,8 @@
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { REALM_PLACEHOLDERS, TOKEN_CLIENTS, checkRealm, placeholdersIn } from "../src/realm-check.js";
+import { REALM_PLACEHOLDERS, SMTP_SETTINGS, TOKEN_CLIENTS, checkRealm, placeholdersIn } from "../src/realm-check.js";
 import type { Realm } from "../src/realm-check.js";
 
 const read = (file: string): string => readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
@@ -205,6 +207,7 @@ describe("the checks catch a weakened realm", () => {
     ["a second platform admin", (r) => r["users"].push({ username: "x", realmRoles: ["platform-admin"] }), /exactly one platform admin/],
     ["an undocumented placeholder", (r) => (r["displayName"] = "${SOMETHING_NEW}"), /SOMETHING_NEW is not in REALM_PLACEHOLDERS/],
     ["a missing web client", (r) => (r["clients"] = r["clients"].filter((c: Json) => c["clientId"] !== "web")), /client "web" is missing/],
+    ["a missing tenants client", (r) => (r["clients"] = r["clients"].filter((c: Json) => c["clientId"] !== "tenants")), /client "tenants" is missing/],
   ];
 
   it.each(cases)("%s", (_name, change, expected) => {
@@ -261,6 +264,51 @@ describe("the service accounts that only get tokens", () => {
   });
 });
 
+describe("e-mail verification", () => {
+  const smtp = (r: Json): Json => r["smtpServer"];
+
+  it("is on, and the mail server takes every setting from the environment", () => {
+    const r: Json = realm();
+    expect(r["verifyEmail"]).toBe(true);
+    for (const [key, setting] of Object.entries(SMTP_SETTINGS)) {
+      expect(smtp(r)[key], key).toBe(`\${${setting}}`);
+      expect(REALM_PLACEHOLDERS, setting).toContain(setting);
+    }
+    expect(Object.keys(smtp(r)).sort()).toEqual([...Object.keys(SMTP_SETTINGS), "fromDisplayName"].sort());
+    expect(smtp(r)["fromDisplayName"]).toBe("Chance");
+  });
+
+  const weakened: [string, (r: Json) => void, RegExp][] = [
+    ["verification switched off", (r) => (r["verifyEmail"] = false), /^verifyEmail must be true/],
+    ["verification left out", (r) => delete r["verifyEmail"], /^verifyEmail must be true/],
+    ["verification as the string \"true\"", (r) => (r["verifyEmail"] = "true"), /^verifyEmail must be true/],
+    ["no mail server", (r) => delete r["smtpServer"], /^smtpServer is missing/],
+    ["a mail server that is a string", (r) => (r["smtpServer"] = "${SMTP_HOST}"), /^smtpServer is missing/],
+    ["a host written into the file", (r) => (smtp(r)["host"] = "smtp.example.com"), /^smtpServer\.host must be the placeholder \$\{SMTP_HOST\} \(a literal/],
+    ["a login written into the file", (r) => (smtp(r)["user"] = "mailer"), /^smtpServer\.user must be the placeholder \$\{SMTP_USER\} \(a literal/],
+    ["a password written into the file", (r) => (smtp(r)["password"] = "hunter2hunter2"), /^smtpServer\.password must be the placeholder \$\{SMTP_PASSWORD\} \(a literal/],
+    ["no password key", (r) => delete smtp(r)["password"], /^smtpServer\.password must be the placeholder \$\{SMTP_PASSWORD\}$/],
+    ["the login's setting as the password", (r) => (smtp(r)["password"] = "${SMTP_USER}"), /^smtpServer\.password must be the placeholder \$\{SMTP_PASSWORD\}$/],
+    ["a fixed sender", (r) => (smtp(r)["from"] = "no-reply@example.com"), /^smtpServer\.from must be the placeholder \$\{SMTP_FROM\}$/],
+    ["a fixed port", (r) => (smtp(r)["port"] = "587"), /^smtpServer\.port must be the placeholder \$\{SMTP_PORT\}$/],
+    ["TLS fixed off", (r) => (smtp(r)["ssl"] = "false"), /^smtpServer\.ssl must be the placeholder \$\{SMTP_SSL\}$/],
+    ["STARTTLS fixed on", (r) => (smtp(r)["starttls"] = "true"), /^smtpServer\.starttls must be the placeholder \$\{SMTP_STARTTLS\}$/],
+    ["the login fixed off", (r) => (smtp(r)["auth"] = "false"), /^smtpServer\.auth must be the placeholder \$\{SMTP_AUTH\}$/],
+    ["a token login with its secret", (r) => Object.assign(smtp(r), { authType: "token", authTokenClientSecret: "s3cret" }), /^smtpServer\.authTokenClientSecret is not allowed/],
+    ["mails written to the server log", (r) => (smtp(r)["debug"] = "true"), /^smtpServer\.debug is not allowed/],
+    ["another key, even with a placeholder", (r) => (smtp(r)["replyTo"] = "${SMTP_FROM}"), /^smtpServer\.replyTo is not allowed \(only host, .*fromDisplayName\)$/],
+  ];
+
+  it.each(weakened)("the check refuses %s", (_name, change, expected) => {
+    const problems = mutated(change);
+    expect(problems.some((problem) => expected.test(problem)), problems.join("\n")).toBe(true);
+  });
+
+  it("calls a literal host a leak, another setting's placeholder only wrong", () => {
+    expect(mutated((r) => (smtp(r)["host"] = "${SMTP_FROM}"))).toContain("smtpServer.host must be the placeholder ${SMTP_HOST}");
+  });
+});
+
 describe("the image", () => {
   it("refuses to start without any of the realm's settings", () => {
     const entrypoint = read("docker-entrypoint.sh");
@@ -276,6 +324,59 @@ describe("the image", () => {
       expect(notInConfigMap, name).toContain(name);
       expect(read("helm/values.yaml"), name).toContain(name);
     }
+  });
+
+  describe("its entrypoint checks the mail settings before Keycloak starts", () => {
+    const script = fileURLToPath(new URL("../docker-entrypoint.sh", import.meta.url));
+    const start = (env: NodeJS.ProcessEnv) => spawnSync("bash", [script], { env, encoding: "utf8" });
+    // Past every check the script execs Keycloak, which this machine does not have: bash answers 127.
+    const STARTED = 127;
+    const names = [...(/^required=\(\n([^)]*)\)/m.exec(read("docker-entrypoint.sh"))?.[1] ?? "").matchAll(/\S+/g)].map(([name]) => name);
+    const relay = (): NodeJS.ProcessEnv => ({
+      PATH: process.env["PATH"],
+      ...Object.fromEntries(names.map((name) => [name, "set"])),
+      SMTP_PORT: "587",
+      SMTP_FROM: "no-reply@chance.example",
+      SMTP_SSL: "false",
+      SMTP_STARTTLS: "true",
+      SMTP_AUTH: "true",
+    });
+
+    it("reads the settings it requires from one list", () => {
+      expect(names).toEqual(expect.arrayContaining(REALM_PLACEHOLDERS));
+      expect(names).toContain("KC_HOSTNAME");
+    });
+
+    it.each<[string, NodeJS.ProcessEnv]>([
+      ["a relay with a login over STARTTLS", {}],
+      ["a relay with a login over TLS", { SMTP_PORT: "465", SMTP_SSL: "true", SMTP_STARTTLS: "false" }],
+      ["the local mail catcher, plain and without a login", { SMTP_PORT: "1025", SMTP_FROM: "no-reply@chance.localhost", SMTP_STARTTLS: "false", SMTP_AUTH: "false" }],
+      ["the highest port", { SMTP_PORT: "65535" }],
+    ])("starts with %s", (_name, change) => {
+      const result = start({ ...relay(), ...change });
+      expect(result.status, result.stderr).toBe(STARTED);
+    });
+
+    it.each<[string, NodeJS.ProcessEnv, RegExp]>([
+      ["an empty host", { SMTP_HOST: "" }, /^identity: missing settings: SMTP_HOST$/m],
+      ["no password, even where no login is sent", { SMTP_AUTH: "false", SMTP_STARTTLS: "false", SMTP_PASSWORD: undefined }, /^identity: missing settings: SMTP_PASSWORD$/m],
+      ["two missing settings, both named", { SMTP_USER: "", SMTP_PASSWORD: "" }, /^identity: missing settings: SMTP_USER SMTP_PASSWORD$/m],
+      ["yes for a switch", { SMTP_STARTTLS: "yes" }, /^identity: SMTP_STARTTLS must be true or false$/m],
+      ["TRUE for a switch", { SMTP_AUTH: "TRUE" }, /^identity: SMTP_AUTH must be true or false$/m],
+      ["a service name as the port", { SMTP_PORT: "smtp" }, /^identity: SMTP_PORT must be a port from 1 to 65535$/m],
+      ["port 0", { SMTP_PORT: "0" }, /SMTP_PORT must be a port/],
+      ["port 65536", { SMTP_PORT: "65536" }, /SMTP_PORT must be a port/],
+      ["a name as the sender", { SMTP_FROM: "Chance" }, /^identity: SMTP_FROM must be an address alone/m],
+      ["a sender without a domain", { SMTP_FROM: "no-reply@" }, /SMTP_FROM must be an address alone/],
+      ["a sender with a display name", { SMTP_FROM: "Chance <no-reply@chance.example>" }, /SMTP_FROM must be an address alone/],
+      ["a login over a plain connection", { SMTP_STARTTLS: "false" }, /^identity: SMTP_AUTH=true needs SMTP_SSL=true or SMTP_STARTTLS=true$/m],
+      ["TLS and STARTTLS at once", { SMTP_SSL: "true" }, /^identity: SMTP_SSL and SMTP_STARTTLS are both true: choose one$/m],
+    ])("refuses %s", (_name, change, message) => {
+      const result = start({ ...relay(), ...change });
+      expect(result.status).toBe(64);
+      expect(result.stderr).toMatch(message);
+      expect(result.stdout).toBe("");
+    });
   });
 
   it("pins the Keycloak base image by digest and imports the realm on start", () => {

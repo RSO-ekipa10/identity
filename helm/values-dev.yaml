@@ -2,3 +2,5 @@
 env:
   KC_LOG_CONSOLE_OUTPUT: default
   KC_LOG_LEVEL: info,org.keycloak.events:debug
+  # SMTP_HOST and SMTP_FROM are empty in values.yaml: point them at a mail server in the cluster, e.g. a mail catcher
+  # with SMTP_STARTTLS "false" and SMTP_AUTH "false" as in compose.yaml.

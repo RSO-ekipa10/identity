@@ -4,12 +4,14 @@ import { DockerComposeEnvironment, Wait } from "testcontainers";
 import type { StartedDockerComposeEnvironment } from "testcontainers";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-// Starts compose.yaml (the image built from the Dockerfile, with its database) and checks what the services rely on.
+// Starts compose.yaml (the image built from the Dockerfile, with its database and the mail catcher) and checks what
+// the services rely on.
 // The secrets are the local development values of compose.yaml.
 const ROOT = new URL("../../", import.meta.url).pathname;
 const BASE = "http://localhost:8081";
 const MANAGEMENT = "http://localhost:9001";
 const ADMIN = `${BASE}/admin/realms/chance`;
+const MAILPIT = "http://localhost:8025/api/v1";
 const LOCAL = {
   tenantsSecret: "tenants-local-secret",
   paymentsSecret: "payments-local-secret",
@@ -87,6 +89,32 @@ async function createGroup(tenants: string, organizationId: string, name: string
   return created.location?.split("/").at(-1) ?? "";
 }
 
+/** The mails Mailpit holds for an address, newest first; it stores a mail a moment after Keycloak hands it over. */
+async function mailsTo(address: string): Promise<Json[]> {
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    const found = (await (await fetch(`${MAILPIT}/search?query=${encodeURIComponent(`to:"${address}"`)}`)).json()) as Json;
+    if ((found["messages"] as Json[]).length > 0) return found["messages"] as Json[];
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  return [];
+}
+
+/** Keycloak's sign-up page as the web app opens it (prompt=create), with the cookies that tie the form to it. */
+async function signUpForm(): Promise<{ status: number; html: string; cookies: string }> {
+  const query = new URLSearchParams({
+    client_id: "web",
+    response_type: "code",
+    scope: "openid",
+    redirect_uri: "http://localhost:5173/auth/callback",
+    code_challenge: "integration-test-challenge-0123456789-abcdefghij",
+    code_challenge_method: "S256",
+    prompt: "create",
+  });
+  const page = await fetch(`${BASE}/realms/chance/protocol/openid-connect/auth?${query.toString()}`);
+  const cookies = page.headers.getSetCookie().map((cookie) => cookie.split(";")[0]);
+  return { status: page.status, html: await page.text(), cookies: cookies.join("; ") };
+}
+
 beforeAll(async () => {
   environment = await new DockerComposeEnvironment(ROOT, "compose.yaml")
     .withBuild()
@@ -115,6 +143,74 @@ describe("the imported realm", () => {
     const [web] = (await api(await masterToken(), "GET", "/clients?clientId=web")).json as Json[];
     expect(web).toMatchObject({ publicClient: true, redirectUris: ["http://localhost:5173/*"], webOrigins: ["http://localhost:5173"] });
     expect(web?.["attributes"]).toMatchObject({ "pkce.code.challenge.method": "S256", "post.logout.redirect.uris": "http://localhost:5173/*" });
+  });
+});
+
+describe("e-mail verification", () => {
+  it("is on, with the mail server of compose.yaml and its password hidden from the admin API", async () => {
+    const realm = (await api(await masterToken(), "GET", "")).json as Json;
+    expect(realm["verifyEmail"]).toBe(true);
+    expect(realm["smtpServer"]).toMatchObject({
+      host: "mailpit",
+      port: "1025",
+      from: "no-reply@chance.localhost",
+      fromDisplayName: "Chance",
+      ssl: "false",
+      starttls: "false",
+      auth: "false",
+      user: "mailpit-local",
+    });
+    expect(realm["smtpServer"]["password"]).not.toContain("mailpit");
+  });
+
+  it("mails a new address a link into the realm, which the mail catcher keeps", async () => {
+    const admin = await masterToken();
+    const address = `signup-${randomUUID().slice(0, 8)}@example.com`;
+    const created = await api(admin, "POST", "/users", { username: address.split("@")[0], email: address, enabled: true, emailVerified: false });
+    expect(created.status).toBe(201);
+    const userId = created.location?.split("/").at(-1) ?? "";
+    expect((await api(admin, "PUT", `/users/${userId}/send-verify-email`)).status).toBe(204);
+
+    const [mail] = await mailsTo(address);
+    expect(mail, "no mail arrived").toBeDefined();
+    expect(mail?.["From"]).toMatchObject({ Name: "Chance", Address: "no-reply@chance.localhost" });
+    const message = (await (await fetch(`${MAILPIT}/message/${mail?.["ID"]}`)).json()) as Json;
+    expect(message["Text"]).toContain(`${BASE}/realms/chance/login-actions/action-token?key=`);
+
+    // The mail alone proves nothing: the address counts only once the link is followed.
+    expect(((await api(admin, "GET", `/users/${userId}`)).json as Json)["emailVerified"]).toBe(false);
+  });
+
+  it("opens the sign-up form for the web app, without a password field while the address is unproven", async () => {
+    const { status, html } = await signUpForm();
+    expect(status).toBe(200);
+    expect(html).toMatch(/id="email"/);
+    // With verifyEmail on, Keycloak asks for the password after the mailed link, not on this form.
+    expect(html).not.toMatch(/id="password"/);
+  });
+
+  it("signs a person up through that form: the mail goes out, and the account has no password until its link", async () => {
+    const { html, cookies } = await signUpForm();
+    const action = /id="kc-register-form"[^>]*\saction="([^"]+)"/.exec(html)?.[1]?.replaceAll("&amp;", "&") ?? "";
+    const name = `dana-${randomUUID().slice(0, 8)}`;
+    const sent = await fetch(action, {
+      method: "POST",
+      redirect: "manual",
+      headers: { cookie: cookies, "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ username: name, email: `${name}@example.com`, firstName: "Dana", lastName: "Zupan" }),
+    });
+    expect(sent.status).toBe(302);
+    // Keycloak sends the mail when it shows the page that asks for the link, so the browser's next step is part of it.
+    const session = [cookies, ...sent.headers.getSetCookie().map((cookie) => cookie.split(";")[0])].join("; ");
+    const waiting = await fetch(sent.headers.get("location") ?? "", { headers: { cookie: session } });
+    expect(await waiting.text()).toMatch(/verify your email/i);
+
+    const admin = await masterToken();
+    const [user] = (await api(admin, "GET", `/users?username=${name}&exact=true`)).json as Json[];
+    expect(user).toMatchObject({ username: name, email: `${name}@example.com`, emailVerified: false, enabled: true });
+    expect(user?.["requiredActions"]).toContain("UPDATE_PASSWORD");
+    expect((await api(admin, "GET", `/users/${user?.["id"]}/credentials`)).json).toEqual([]);
+    expect(await mailsTo(`${name}@example.com`)).toHaveLength(1);
   });
 });
 
