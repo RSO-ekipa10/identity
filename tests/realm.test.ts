@@ -1150,4 +1150,15 @@ describe("the image", () => {
     expect(dockerfile).toContain("realm/chance-realm.json /opt/keycloak/data/import/");
     expect(dockerfile).toMatch(/CMD \["start", "--optimized", "--import-realm"\]/);
   });
+
+  it("runs on a read-only file system with a tmp folder of its own, under compose and in the chart", () => {
+    const compose = read("compose.yaml");
+    expect(read("Dockerfile")).toMatch(/^USER 1000$/m);
+    expect(compose).toMatch(/^ {4}read_only: true$/m);
+    // Owned by the user of the image: Keycloak keeps the gzip copies of theme resources there.
+    expect(compose).toMatch(/^ {6}- \/opt\/keycloak\/data\/tmp:uid=1000,gid=0,mode=0770$/m);
+    const deployment = read("helm/templates/deployment.yaml");
+    expect(deployment).toMatch(/- name: keycloak-tmp\n\s+mountPath: \/opt\/keycloak\/data\/tmp\n/);
+    expect(deployment).toMatch(/- name: keycloak-tmp\n\s+emptyDir:/);
+  });
 });

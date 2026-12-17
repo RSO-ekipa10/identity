@@ -257,6 +257,17 @@ describe("the imported realm", () => {
     expect((await fetch(`${BASE}/health/ready`)).status).toBe(404);
   });
 
+  it("serves the login page's style sheets compressed, which needs a tmp folder it can write", async () => {
+    const login = await browser()(authorizeUrl("web", { code_challenge: "integration-test-challenge-0123456789-abcdefghij", code_challenge_method: "S256" }));
+    const sheets = [...login.html.matchAll(/href="(\/resources\/[^"]+\.css)"/g)].map(([, path = ""]) => path);
+    expect(sheets.length).toBeGreaterThan(0);
+    for (const path of sheets) {
+      const sheet = await fetch(`${BASE}${path}`, { headers: { "accept-encoding": "gzip" } });
+      expect(sheet.status, path).toBe(200);
+      expect(sheet.headers.get("content-encoding"), path).toBe("gzip");
+    }
+  });
+
   it("serves its metrics for Prometheus on the management port and nowhere else, with request histograms", async () => {
     // One request first: the request series exist only once something was served.
     await fetch(`${BASE}/realms/chance/.well-known/openid-configuration`);

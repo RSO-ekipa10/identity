@@ -65,7 +65,8 @@ services:
     read_only: true
     tmpfs:
       - /tmp
-      - /opt/keycloak/data/tmp
+      # Keycloak's scratch folder (the gzip copies of theme resources), owned by the user it runs as.
+      - /opt/keycloak/data/tmp:uid=1000,gid=0,mode=0770
     mem_limit: 1g
     ports:
       - "127.0.0.1:8081:8080"
