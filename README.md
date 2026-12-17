@@ -38,7 +38,7 @@ get service tokens of their own without admin rights, which the other services a
 | First platform admin | The user `PLATFORM_ADMIN_USERNAME` with the address `PLATFORM_ADMIN_EMAIL`, imported as verified, the name `Platform Admin` and a temporary password. Its first login asks for a new password and nothing else: no address, no name, no mail, so it works before any mail relay does. The realm check refuses a missing or literal address, an unverified one, an empty name and any further required action |
 | Sign-up | Anyone may register (`registrationAllowed`); a client opens the form directly with `prompt=create`. The form belongs to the realm's own flow `chance registration` (`registrationFlow`) and asks for the profile and **no password**: with `verifyEmail` on, the flow's password step only gives the new account the required action `UPDATE_PASSWORD`, which runs after `VERIFY_EMAIL`. Whoever follows the mailed link chooses the password, in any browser, and the session that signed up ends without one. The realm check refuses Keycloak's built-in flow (the file cannot state its steps), a step beside the form, a missing or disabled password step and its option `always_set_password_on_register_form`: a password typed into the form by whoever signed up would still open the account after the owner of the address followed the link |
 | E-mail verification | `verifyEmail` is on: Keycloak mails a new address a link, and the token's `email_verified` is `true` only once the link was followed. The tenants service lets only a verified address create an organization. The mail server is the realm's `smtpServer`; its host, port, sender, encryption and login are `${SMTP_...}` placeholders, and the realm check refuses a literal one and any further key. The mail's text is the realm's own (`localizationTexts.en`): it says that the link also sets the password and tells a person who never signed up to leave it alone; the realm check wants the link and that sentence in the plain and in the HTML part |
-| Required actions | Listed in full, because a file that lists any replaces Keycloak's defaults. `VERIFY_EMAIL` (priority 50) runs before `UPDATE_PASSWORD` (57). `UPDATE_EMAIL` is **on**, where Keycloak adds it switched off: the profile forms and the account console then show a user's address read-only, and a change would go through a link mailed to the new address. The image names the feature behind it (`KC_FEATURES=update-email`). `TERMS_AND_CONDITIONS` and `delete_account` stay off |
+| Required actions | Listed in full, because a file that lists any replaces Keycloak's defaults. `VERIFY_EMAIL` (priority 50) runs before `UPDATE_PASSWORD` (57), as in Keycloak 26.8.2's defaults, and the realm check holds that order. `UPDATE_EMAIL` is **on**, where Keycloak adds it switched off: the profile forms and the account console then show a user's address read-only, and a change would go through a link mailed to the new address. The image names the feature behind it (`KC_FEATURES=update-email`). `TERMS_AND_CONDITIONS` and `delete_account` stay off |
 | A user's own address | Users do not change it; an admin does on request. The link of Keycloak's e-mail change works for whoever follows it, in any browser, and moves the asking account to that address as verified. So the link expires after one second (realm attribute `actionTokenGeneratedByUserLifespan.update-email` = `1`) and the mail to the new address does not carry it: the realm's text says that nothing was changed. The realm check allows only this attribute and `CreateDefaultClientScopes` (a lifetime per kind of link would override the 5 minutes above) and wants `internationalizationEnabled` off, because the realm's mail texts exist in English only |
 | Lifetimes | A login page works for 15 minutes (`accessCodeLifespanLogin` 900, Keycloak's default is 30), the page of a required action for 5 (`accessCodeLifespanUserAction` 300) and a link mailed at a user's request for 5 (`actionTokenGeneratedByUserLifespan` 300). The realm check refuses longer ones |
 | Password reset | `resetPasswordAllowed` is on: *Forgot Password?* on the login page starts Keycloak's built-in flow `reset credentials`, which mails the account's address a link through the same `smtpServer`; the password chosen there replaces the old one. The realm check requires the reset while sign-up is open and refuses any other reset flow, bound to the realm or defined in the file under Keycloak's name |
@@ -186,6 +186,8 @@ What stays open:
   then linked to that other account, whose password the person has just given. The account that was found stays
   without a link.
 - The account console lets a signed-in user link and remove providers (T6).
+- A realm imported before these settings keeps the ones it had until they are made by hand ("A realm that exists
+  already"); the realm check reads only the file.
 
 ## Run locally
 
@@ -299,17 +301,35 @@ a last name.
 
 **Sign-up, required actions and lifetimes.** Console: *Authentication → Flows → registration → Duplicate* as
 `chance registration`, then *Bind flow → Registration flow* (the copy keeps Keycloak's steps, the password step
-without its option); *Authentication → Required actions*: *Update Email* on; *Realm settings → Localization → Realm
-overrides*: the four texts of the realm file for `en` (`emailVerification...` and `emailUpdateConfirmation...`), and
-*Internationalization* off. The lifetimes:
+without its option); *Authentication → Required actions*: *Update Email* on, and *Verify Email* above *Update
+Password* (the table lists the actions in the order they run; a row is moved by dragging it); *Realm settings →
+Localization → Realm overrides*: the four texts of the realm file for `en` (`emailVerification...` and
+`emailUpdateConfirmation...`), and *Internationalization* off.
+
+A user's pending actions run by priority, lowest first. The realm file gives `VERIFY_EMAIL` 50 and `UPDATE_PASSWORD`
+57; a realm that Keycloak 26.8.2 creates without a list has the same priorities and differs only in `UPDATE_EMAIL`,
+which is off. A realm whose actions were moved in the console, or one created by another Keycloak version, may run
+the password first: the browser that signed up would then choose the password before anybody followed the mailed
+link (T2, T3). The last line lists the actions in the order they run:
+
+```bash
+$kcadm update authentication/required-actions/UPDATE_EMAIL -r chance "${cfg[@]}" -s enabled=true
+$kcadm update authentication/required-actions/VERIFY_EMAIL -r chance "${cfg[@]}" -s priority=50
+$kcadm update authentication/required-actions/UPDATE_PASSWORD -r chance "${cfg[@]}" -s priority=57
+$kcadm get authentication/required-actions -r chance "${cfg[@]}" --fields alias,enabled,priority --format csv --noquotes
+```
+
+The lifetimes, then the one second of the e-mail change link (T5), which is the realm attribute
+`actionTokenGeneratedByUserLifespan.update-email`. `kcadm.sh update` reads the realm and sends it back whole, so the
+other attributes stay; a `PUT` of the realm with nothing but `attributes` drops the ones it does not list.
 
 ```bash
 $kcadm update realms/chance "${cfg[@]}" -s accessCodeLifespanLogin=900 -s accessCodeLifespanUserAction=300 \
   -s actionTokenGeneratedByUserLifespan=300
+$kcadm get realms/chance "${cfg[@]}" --fields accessCodeLifespanLogin,accessCodeLifespanUserAction,actionTokenGeneratedByUserLifespan
+$kcadm update realms/chance "${cfg[@]}" -s 'attributes."actionTokenGeneratedByUserLifespan.update-email"=1'
+$kcadm get realms/chance "${cfg[@]}" --fields 'attributes(actionTokenGeneratedByUserLifespan.update-email)'   # plain attributes prints {}
 ```
-
-The one second of the e-mail change link is the realm attribute `actionTokenGeneratedByUserLifespan.update-email`
-with the value `1`, among the `attributes` of the realm in the Admin REST API.
 
 **Browser login.** A realm from before keeps Keycloak's `browser` flow until `chance browser` exists there.
 Console: *Authentication → Flows → Create flow* `chance browser` with its four subflows and their steps as the realm
