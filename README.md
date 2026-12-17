@@ -259,6 +259,13 @@ deploy with its smoke test (Keycloak ready, the realm imported) and the rollback
   client secret, `SMTP_USER` and `SMTP_PASSWORD`, `GOOGLE_CLIENT_SECRET` and the platform admin's address
   (`PLATFORM_ADMIN_EMAIL=<address>`); `SMTP_HOST`, `SMTP_FROM` and `GOOGLE_CLIENT_ID` stop it the same way until the
   prod values hold them.
+- The other services of Chance read their secrets from the files of a mounted Secret (ADR-064); Keycloak keeps them
+  in environment variables (`envFrom`). Its options (`KC_DB_PASSWORD`, `KC_BOOTSTRAP_ADMIN_PASSWORD`) have no `*_FILE`
+  form, and the realm import fills its `${...}` placeholders (the client secrets, `PLATFORM_ADMIN_*`, `SMTP_*`,
+  `GOOGLE_*`) from the environment only. An entrypoint that read mounted files and exported them would put the values
+  back into the server's environment and gain nothing. Keycloak's file vault could hold the mail password and Google's
+  client secret, but neither the options nor the import's placeholders: it would split the secrets over two
+  mechanisms and needs an image built for it, so it is not used.
 - The Google provider in the realm file: its switches (`enabled`, `trustEmail`, `storeToken`,
   `addReadTokenRoleOnCreate`, `authenticateByDefault`, `linkOnly`, `hideOnLogin`) are booleans, and `config` is a map
   of strings with `clientId`, `clientSecret`, `defaultScope` and `syncMode` (`LEGACY`, `IMPORT` or `FORCE`). Keycloak

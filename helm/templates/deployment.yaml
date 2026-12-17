@@ -52,6 +52,9 @@ spec:
           envFrom:
             - configMapRef:
                 name: {{ include "identity.fullname" . }}
+            # Variables, not mounted files: Keycloak has no *_FILE form of its options (KC_DB_PASSWORD,
+            # KC_BOOTSTRAP_ADMIN_PASSWORD), and the realm import fills its ${...} placeholders from the environment
+            # only.
             - secretRef:
                 name: {{ .Values.existingSecret }}
                 optional: true

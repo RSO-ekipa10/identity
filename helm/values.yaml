@@ -25,7 +25,8 @@ podAnnotations: {}
 # TENANTS_CLIENT_SECRET, PAYMENTS_CLIENT_SECRET, MARKET_MAKER_CLIENT_SECRET, MARKETS_CLIENT_SECRET and
 # TENANTS_MARKETS_CLIENT_SECRET, the mail relay's login SMTP_USER and SMTP_PASSWORD, and GOOGLE_CLIENT_SECRET of the
 # Google OAuth client. Keycloak does not start while one of them is missing. The Deployment lists this Secret after
-# the ConfigMap in envFrom, so its values win.
+# the ConfigMap in envFrom, so its values win. They are environment variables on purpose, not mounted files: the
+# Deployment says why.
 existingSecret: identity-env
 
 # Non-secret settings, rendered into a ConfigMap (every value a string).
