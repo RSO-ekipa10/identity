@@ -72,6 +72,10 @@ const stepOf = (r: Json, alias: string, authenticator: string): Json => stepsOf(
 const withoutFlow = (r: Json, alias: string): void => {
   r["authenticationFlows"] = r["authenticationFlows"].filter((flow: Json) => flow["alias"] !== alias);
 };
+const profileComponent = (r: Json): Json => r["components"]["org.keycloak.userprofile.UserProfileProvider"][0];
+/** Keycloak keeps the user profile as one JSON string in the component's config. */
+const profile = (r: Json): Json => JSON.parse(profileComponent(r)["config"]["kc.user.profile.config"][0]);
+const profileAttribute = (r: Json, name: string): Json => profile(r)["attributes"].find((attribute: Json) => attribute["name"] === name);
 type Weakening = [name: string, change: (r: Json) => void, expected: RegExp];
 /** The realm with one change must give a problem that matches. */
 const expectProblem = (change: (r: Json) => void, expected: RegExp): void => {
@@ -698,9 +702,7 @@ describe("account takeover protections", () => {
   const LINK = "chance first broker login link existing";
   const SECOND_FACTOR = "chance first broker login second factor";
   const PASSWORD = "idp-username-password-form";
-  const profileComponent = (r: Json): Json => r["components"]["org.keycloak.userprofile.UserProfileProvider"][0];
-  const profile = (r: Json): Json => JSON.parse(profileComponent(r)["config"]["kc.user.profile.config"][0]);
-  /** The realm with its user profile changed; Keycloak keeps the profile as a JSON string. */
+  /** The realm with its user profile changed. */
   const withProfile =
     (change: (attribute: (name: string) => Json, profile: Json) => void) =>
     (r: Json): void => {
@@ -738,7 +740,7 @@ describe("account takeover protections", () => {
     const r: Json = realm();
     expect(r["components"]["org.keycloak.userprofile.UserProfileProvider"]).toHaveLength(1);
     expect(profileComponent(r)["providerId"]).toBe("declarative-user-profile");
-    const attribute = (name: string): Json => profile(r)["attributes"].find((candidate: Json) => candidate["name"] === name);
+    const attribute = (name: string): Json => profileAttribute(r, name);
     const allowed = new RegExp(attribute("username")["validations"]["pattern"]["pattern"]);
     for (const name of ["victim@example.com", "@", "a@b"]) expect(allowed.test(name), name).toBe(false);
     for (const name of ["google.112233445566778899", "platform-admin", "trader-2118509049", "ana.kovac"]) expect(allowed.test(name), name).toBe(true);
@@ -1010,6 +1012,20 @@ describe("the first platform admin", () => {
 
   it.each(incomplete)("the check refuses one %s", (_name, change, expected) => expectProblem(change, expected));
 
+  it("is never named with the @ the user profile refuses: the entrypoint and the chart's schema hold the profile's pattern", () => {
+    const r: Json = realm();
+    const pattern: string = profileAttribute(r, "username")["validations"]["pattern"]["pattern"];
+    // The import fills in the placeholder without the profile's checks; the setting's checks stand in for them.
+    expect(admin(r)["username"]).toBe(PLATFORM_ADMIN.username);
+    expect(/^user_name='([^']*)'$/m.exec(read("docker-entrypoint.sh"))?.[1]).toBe(pattern);
+    const env = (JSON.parse(read("helm/values.schema.json")) as Json)["properties"]["env"];
+    expect(env["properties"]["PLATFORM_ADMIN_USERNAME"]["pattern"]).toBe(pattern);
+    for (const file of ["compose.yaml", "helm/values.yaml"]) {
+      const name = /^\s+PLATFORM_ADMIN_USERNAME: (\S+)$/m.exec(read(file))?.[1] ?? "";
+      expect(new RegExp(pattern).test(name), `${file}: ${name}`).toBe(true);
+    }
+  });
+
   it("has a local address in compose.yaml and an empty key in the chart; the real one is in the Secret, which envFrom lists last", () => {
     expect(read("compose.yaml")).toMatch(/^\s+PLATFORM_ADMIN_EMAIL: platform-admin@chance\.localhost # hooks:allow local development only$/m);
     const env = (JSON.parse(read("helm/values.schema.json")) as Json)["properties"]["env"];
@@ -1068,6 +1084,8 @@ describe("the image", () => {
       ["a relay with a login over TLS", { SMTP_PORT: "465", SMTP_SSL: "true", SMTP_STARTTLS: "false" }],
       ["the local mail catcher, plain and without a login", { SMTP_PORT: "1025", SMTP_FROM: "no-reply@chance.localhost", SMTP_STARTTLS: "false", SMTP_AUTH: "false" }],
       ["the highest port", { SMTP_PORT: "65535" }],
+      ["the platform admin's name of the chart", { PLATFORM_ADMIN_USERNAME: "platform-admin" }],
+      ["a platform admin's name with a dot", { PLATFORM_ADMIN_USERNAME: "ana.kovac" }],
     ])("starts with %s", (_name, change) => {
       const result = start({ ...relay(), ...change });
       expect(result.status, result.stderr).toBe(STARTED);
@@ -1091,6 +1109,13 @@ describe("the image", () => {
       ["a name as the platform admin's address", { PLATFORM_ADMIN_EMAIL: "Platform Admin" }, /^identity: PLATFORM_ADMIN_EMAIL must be an address alone/m],
       ["a platform admin's address without a domain", { PLATFORM_ADMIN_EMAIL: "platform-admin@" }, /PLATFORM_ADMIN_EMAIL must be an address alone/],
       ["a platform admin's address with a display name", { PLATFORM_ADMIN_EMAIL: "Admin <platform-admin@chance.example>" }, /PLATFORM_ADMIN_EMAIL must be an address alone/],
+      [
+        "an address as the platform admin's name",
+        { PLATFORM_ADMIN_USERNAME: "platform-admin@chance.example" },
+        /^identity: PLATFORM_ADMIN_USERNAME must be a name without @, such as platform-admin$/m,
+      ],
+      ["an @ at the end of the platform admin's name", { PLATFORM_ADMIN_USERNAME: "platform-admin@" }, /PLATFORM_ADMIN_USERNAME must be a name without @/],
+      ["an @ alone as the platform admin's name", { PLATFORM_ADMIN_USERNAME: "@" }, /PLATFORM_ADMIN_USERNAME must be a name without @/],
       ["no Google client id", { GOOGLE_CLIENT_ID: "" }, /^identity: missing settings: GOOGLE_CLIENT_ID$/m],
       ["no Google client secret", { GOOGLE_CLIENT_SECRET: undefined }, /^identity: missing settings: GOOGLE_CLIENT_SECRET$/m],
       ["neither half of the Google client", { GOOGLE_CLIENT_ID: undefined, GOOGLE_CLIENT_SECRET: "" }, /^identity: missing settings: GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET$/m],

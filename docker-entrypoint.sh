@@ -63,6 +63,12 @@ fi
 if [[ ! "$PLATFORM_ADMIN_EMAIL" =~ $address ]]; then
   refuse "PLATFORM_ADMIN_EMAIL must be an address alone, such as platform-admin@example.com"
 fi
+# The user profile's pattern for user names; the import does not apply the profile. Addresses sign in too, so an
+# address as the admin's name would be taken: its owner's sign-up is refused as an existing account.
+user_name='^[^@]+$'
+if [[ ! "$PLATFORM_ADMIN_USERNAME" =~ $user_name ]]; then
+  refuse "PLATFORM_ADMIN_USERNAME must be a name without @, such as platform-admin"
+fi
 # The relay's password never goes over a plain connection: TLS from the start (usually 465) or STARTTLS (587).
 if [[ "$SMTP_AUTH" == "true" && "$SMTP_SSL" != "true" && "$SMTP_STARTTLS" != "true" ]]; then
   refuse "SMTP_AUTH=true needs SMTP_SSL=true or SMTP_STARTTLS=true"
