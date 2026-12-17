@@ -471,6 +471,18 @@ describe("the first platform admin", () => {
   ];
 
   it.each(incomplete)("the check refuses one %s", (_name, change, expected) => expectProblem(change, expected));
+
+  it("has a local address in compose.yaml and an empty key in the chart; the real one is in the Secret, which envFrom lists last", () => {
+    expect(read("compose.yaml")).toMatch(/^\s+PLATFORM_ADMIN_EMAIL: platform-admin@chance\.localhost # hooks:allow local development only$/m);
+    const env = (JSON.parse(read("helm/values.schema.json")) as Json)["properties"]["env"];
+    // Required and not refused: the ConfigMap has to hold the key, empty.
+    expect(env["required"]).toContain("PLATFORM_ADMIN_EMAIL");
+    expect(env["propertyNames"]["not"]["enum"]).not.toContain("PLATFORM_ADMIN_EMAIL");
+    for (const values of ["helm/values.yaml", "helm/values-prod.yaml"]) expect(read(values), values).toMatch(/^ {2}PLATFORM_ADMIN_EMAIL: ""$/m);
+    // Of a name in several envFrom sources Kubernetes keeps the value of the last.
+    const envFrom = /^ {10}envFrom:\n((?: {12}.*\n)+)/m.exec(read("helm/templates/deployment.yaml"))?.[1] ?? "";
+    expect([...envFrom.matchAll(/^ {12}- (\w+):$/gm)].map((match) => match[1])).toEqual(["configMapRef", "secretRef"]);
+  });
 });
 
 describe("the image", () => {

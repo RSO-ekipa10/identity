@@ -47,6 +47,8 @@ spec:
             - name: management
               containerPort: 9000
               protocol: TCP
+          # The Secret comes last: of a name both sources hold, Kubernetes keeps the last one's value. The ConfigMap has
+          # PLATFORM_ADMIN_EMAIL empty, and the real address is only in the Secret.
           envFrom:
             - configMapRef:
                 name: {{ include "identity.fullname" . }}

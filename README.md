@@ -62,7 +62,7 @@ the chart's ConfigMap and the secret ones from the Secret `identity-env` (organi
 | `TENANTS_MARKETS_CLIENT_SECRET` | **yes** | Secret of the client `tenants-markets` (the same value as the tenants service's `MARKETS_ADMISSION_CLIENT_SECRET`) |
 | `PLATFORM_ADMIN_USERNAME` | no | User name of the first platform admin |
 | `PLATFORM_ADMIN_PASSWORD` | **yes** | Its temporary password; the first login asks for a new one |
-| `PLATFORM_ADMIN_EMAIL` | no | Its e-mail address, the address alone (`platform-admin@example.com`). Imported as verified, so Keycloak never mails it to check it; empty in the chart until the deploy sets it |
+| `PLATFORM_ADMIN_EMAIL` | **yes** (a person's address, kept out of the tracked files) | Its e-mail address, the address alone (`platform-admin@example.com`). Imported as verified, so Keycloak never mails it to check it. The real address is a line `PLATFORM_ADMIN_EMAIL=<address>` of the organization secret `IDENTITY_ENV`, never a value in `helm/values-prod.yaml`: the chart keeps the key empty because its schema requires it, and the Deployment lists the Secret after the ConfigMap in `envFrom`, so the Secret's value wins. Without that line Keycloak does not start |
 | `SMTP_HOST` | no | Host of the mail relay that sends the verification mails (`mailpit` locally). Empty in the chart until a relay is chosen, so Keycloak does not start |
 | `SMTP_PORT` | no | Its port: `587` with STARTTLS, `465` with TLS, `1025` for the local Mailpit |
 | `SMTP_FROM` | no | Sender of the mails: the address alone, such as `no-reply@example.com`, on a domain the relay may send for (the display name `Chance` is fixed in the realm). Empty in the chart like the host |
@@ -254,8 +254,11 @@ deploy with its smoke test (Keycloak ready, the realm imported) and the rollback
   the realm check requires the first and rejects the second.
 - `smtpServer` is a map of strings in Keycloak, so the port and the three switches are placeholders like the rest; a
   key the realm check does not list (`debug`, `authTokenClientSecret`, `replyTo`, ...) fails the check.
-- Every client secret is a required setting: a new one stops Keycloak at start (exit 64) until the Secret
-  `identity-env` holds it, so it goes into the organization secret `IDENTITY_ENV` before the deploy that brings it.
+- Every secret is a required setting: a new one stops Keycloak at start (exit 64) until the Secret `identity-env`
+  holds it, so it goes into the organization secret `IDENTITY_ENV` before the deploy that brings it. That is every
+  client secret, `SMTP_USER` and `SMTP_PASSWORD`, `GOOGLE_CLIENT_SECRET` and the platform admin's address
+  (`PLATFORM_ADMIN_EMAIL=<address>`); `SMTP_HOST`, `SMTP_FROM` and `GOOGLE_CLIENT_ID` stop it the same way until the
+  prod values hold them.
 - The Google provider in the realm file: its switches (`enabled`, `trustEmail`, `storeToken`,
   `addReadTokenRoleOnCreate`, `authenticateByDefault`, `linkOnly`, `hideOnLogin`) are booleans, and `config` is a map
   of strings with `clientId`, `clientSecret`, `defaultScope` and `syncMode` (`LEGACY`, `IMPORT` or `FORCE`). Keycloak

@@ -21,10 +21,11 @@ podAnnotations: {}
 
 # Secret settings come from this Secret (the pipeline creates it from the organization secret IDENTITY_ENV):
 # KC_DB_USERNAME, KC_DB_PASSWORD, KC_BOOTSTRAP_ADMIN_USERNAME, KC_BOOTSTRAP_ADMIN_PASSWORD, PLATFORM_ADMIN_PASSWORD,
-# the client secrets TENANTS_CLIENT_SECRET, PAYMENTS_CLIENT_SECRET, MARKET_MAKER_CLIENT_SECRET, MARKETS_CLIENT_SECRET
-# and TENANTS_MARKETS_CLIENT_SECRET, the mail relay's login SMTP_USER and SMTP_PASSWORD, and GOOGLE_CLIENT_SECRET of
-# the Google OAuth client. Keycloak does not start while one of them is missing. The Deployment lists this Secret
-# after the ConfigMap in envFrom, so its values win.
+# PLATFORM_ADMIN_EMAIL (a person's real address, kept out of the tracked files), the client secrets
+# TENANTS_CLIENT_SECRET, PAYMENTS_CLIENT_SECRET, MARKET_MAKER_CLIENT_SECRET, MARKETS_CLIENT_SECRET and
+# TENANTS_MARKETS_CLIENT_SECRET, the mail relay's login SMTP_USER and SMTP_PASSWORD, and GOOGLE_CLIENT_SECRET of the
+# Google OAuth client. Keycloak does not start while one of them is missing. The Deployment lists this Secret after
+# the ConfigMap in envFrom, so its values win.
 existingSecret: identity-env
 
 # Non-secret settings, rendered into a ConfigMap (every value a string).
@@ -35,7 +36,9 @@ env:
   KC_HOSTNAME: http://localhost:8081
   CHANCE_WEB_URL: http://localhost:5173
   PLATFORM_ADMIN_USERNAME: platform-admin
-  # The first platform admin's address, imported as verified. Set at deploy; empty, Keycloak refuses to start.
+  # The first platform admin's address, imported as verified. A real one never goes into a values file: it is the
+  # line PLATFORM_ADMIN_EMAIL=<address> of the organization secret IDENTITY_ENV, and the Secret's value wins over this
+  # one. The key stays, empty, because the schema requires it; without the Secret's line Keycloak refuses to start.
   PLATFORM_ADMIN_EMAIL: ""
   KC_LOG_CONSOLE_OUTPUT: json
   KC_LOG_LEVEL: info
