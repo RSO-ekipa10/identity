@@ -1,7 +1,7 @@
 # Keycloak for a development machine, built from the Dockerfile, with a PostgreSQL 18 of its own.
 #   docker compose up -d --build
 # Realm "chance": http://localhost:8081/realms/chance, the issuer the tenants service expects when it runs locally.
-# Admin console: http://localhost:8081/admin. Health (management port): http://localhost:9001/health/ready.
+# Admin console: http://localhost:8081/admin. Management port: http://localhost:9001/health/ready and /metrics.
 # Mails Keycloak sends (the verification mail of a sign-up): http://localhost:8025, kept by Mailpit.
 # Every password and secret here is for local development only; the real ones are in the Secret identity-env.
 name: chance-identity

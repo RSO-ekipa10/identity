@@ -1,7 +1,7 @@
 {{- if .Values.networkPolicy.enabled }}
 # HTTP port: the gateway (browser logins), its token check (oauth2-proxy reads the signing keys) and every Pod of this
-# namespace (signing keys, service tokens, the tenants service's admin calls). Nothing is admitted to the management
-# port; the kubelet probes it from the node.
+# namespace (signing keys, service tokens, the tenants service's admin calls). Management port: only the namespace of
+# Prometheus, for /metrics; the kubelet probes it from the node, and no Pod of this namespace needs it.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -30,5 +30,12 @@ spec:
         - podSelector: {}
       ports:
         - port: http
+          protocol: TCP
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.metrics.namespace | quote }}
+      ports:
+        - port: management
           protocol: TCP
 {{- end }}

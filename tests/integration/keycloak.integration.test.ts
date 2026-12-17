@@ -139,6 +139,17 @@ describe("the imported realm", () => {
     expect((await fetch(`${BASE}/health/ready`)).status).toBe(404);
   });
 
+  it("serves its metrics for Prometheus on the management port and nowhere else, with request histograms", async () => {
+    // One request first: the request series exist only once something was served.
+    await fetch(`${BASE}/realms/chance/.well-known/openid-configuration`);
+    const metrics = await fetch(`${MANAGEMENT}/metrics`);
+    expect(metrics.status).toBe(200);
+    const text = await metrics.text();
+    expect(text).toMatch(/^# HELP /m);
+    expect(text).toMatch(/^http_server_requests_seconds_bucket\{/m);
+    expect((await fetch(`${BASE}/metrics`)).status).toBe(404);
+  });
+
   it("has the placeholders filled in, also where they are part of a longer value", async () => {
     const [web] = (await api(await masterToken(), "GET", "/clients?clientId=web")).json as Json[];
     expect(web).toMatchObject({ publicClient: true, redirectUris: ["http://localhost:5173/*"], webOrigins: ["http://localhost:5173"] });

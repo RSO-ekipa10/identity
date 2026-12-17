@@ -24,6 +24,7 @@
     },
     "service": {
       "type": "object",
+      "description": "The HTTP port only; the management port (health, /metrics) is never in the Service.",
       "additionalProperties": false,
       "required": ["port"],
       "properties": {
@@ -32,6 +33,8 @@
     },
     "podAnnotations": {
       "type": "object",
+      "description": "The chart sets the prometheus.io/* annotations itself (management port 9000, /metrics).",
+      "propertyNames": { "not": { "pattern": "^prometheus\\.io/" } },
       "additionalProperties": { "type": "string" }
     },
     "existingSecret": { "type": "string", "minLength": 1 },
@@ -91,12 +94,21 @@
     "networkPolicy": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["enabled", "gatewayNamespaceLabels", "gatewayPodLabels", "tokenCheckPodLabels"],
+      "required": ["enabled", "gatewayNamespaceLabels", "gatewayPodLabels", "tokenCheckPodLabels", "metrics"],
       "properties": {
         "enabled": { "type": "boolean" },
         "gatewayNamespaceLabels": { "$ref": "#/definitions/labels" },
         "gatewayPodLabels": { "$ref": "#/definitions/labels" },
-        "tokenCheckPodLabels": { "$ref": "#/definitions/labels" }
+        "tokenCheckPodLabels": { "$ref": "#/definitions/labels" },
+        "metrics": {
+          "type": "object",
+          "description": "The namespace of Prometheus, admitted to the management port only.",
+          "additionalProperties": false,
+          "required": ["namespace"],
+          "properties": {
+            "namespace": { "type": "string", "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" }
+          }
+        }
       }
     },
     "smokeTest": {
