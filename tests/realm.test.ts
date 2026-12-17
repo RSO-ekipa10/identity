@@ -4,12 +4,15 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   ALWAYS_SET_PASSWORD,
+  BROWSER_FLOW,
   CHANCE_FIRST_BROKER_LOGIN_FLOW,
   EMAIL_CHANGE_WARNING,
   FIRST_BROKER_LOGIN_FLOW,
   GOOGLE_SCOPES,
   GOOGLE_SETTINGS,
   GOOGLE_USERNAME_TEMPLATE,
+  KNOWN_USER_ROLE,
+  LOGIN_THEME,
   MAX_DESCRIPTION,
   MAX_LIFESPANS,
   PLATFORM_ADMIN,
@@ -91,6 +94,8 @@ describe("the checks catch a weakened realm", () => {
   const tenantsAccount = (r: Json): Json => r["users"].find((u: Json) => u["serviceAccountClientId"] === "tenants");
   const cases: Weakening[] = [
     ["organizations off", (r) => (r["organizationsEnabled"] = false), /organizations must be on/],
+    ["Keycloak's own login pages, by naming no theme", (r) => delete r["loginTheme"], /^loginTheme must be "chance" \(its organization picker shows readable names .*; has: none\)$/],
+    ["another login theme", (r) => (r["loginTheme"] = "keycloak.v2"), /^loginTheme must be "chance" \(.*; has: keycloak\.v2\)$/],
     ["TLS not required", (r) => (r["sslRequired"] = "none"), /sslRequired/],
     ["no brute-force protection", (r) => (r["bruteForceProtected"] = false), /brute-force/],
     ["short passwords", (r) => (r["passwordPolicy"] = "length(8)"), /12 characters/],
@@ -467,6 +472,117 @@ describe("password reset", () => {
     });
     expect(closed).toEqual([]);
   });
+});
+
+describe("the browser login", () => {
+  const ORGANIZATION = "chance browser organization";
+  const KNOWN_USER = "chance browser organization of a known user";
+  const FORMS = "chance browser forms";
+  const SECOND_FACTOR = "chance browser second factor";
+  const PASSWORD_FORM = "auth-username-password-form";
+  const step = (authenticator: string, requirement: string, priority: number): Json => ({ authenticator, authenticatorFlow: false, requirement, priority });
+  const subflow = (flowAlias: string, requirement: string, priority: number): Json => ({ authenticatorFlow: true, flowAlias, requirement, priority });
+  const subflowStep = (r: Json, alias: string, flowAlias: string): Json => stepsOf(r, alias).find((candidate) => candidate["flowAlias"] === flowAlias) as Json;
+  const shape = (r: Json, alias: string): unknown[] => stepsOf(r, alias).map((candidate) => [candidate["authenticator"] ?? candidate["flowAlias"], candidate["requirement"]]);
+  const knownUser = (r: Json): Json => r["authenticatorConfig"].find((config: Json) => config["alias"] === "chance browser known user")["config"];
+  const admin = (r: Json): Json => r["users"].find((user: Json) => user["username"] === PLATFORM_ADMIN.username);
+
+  it("asks for the user name and the password on one page, and for the organization only in a session that is signed in", () => {
+    const r: Json = realm();
+    expect(r["browserFlow"]).toBe(BROWSER_FLOW);
+    expect(flowOf(r, BROWSER_FLOW)).toMatchObject({ topLevel: true, providerId: "basic-flow" });
+    expect(shape(r, BROWSER_FLOW)).toEqual([
+      ["auth-cookie", "ALTERNATIVE"],
+      ["identity-provider-redirector", "ALTERNATIVE"],
+      [ORGANIZATION, "ALTERNATIVE"],
+      [FORMS, "ALTERNATIVE"],
+    ]);
+    expect(shape(r, ORGANIZATION)).toEqual([[KNOWN_USER, "CONDITIONAL"]]);
+    expect(shape(r, KNOWN_USER)).toEqual([
+      ["conditional-user-role", "REQUIRED"],
+      ["organization", "ALTERNATIVE"],
+    ]);
+    expect(stepOf(r, KNOWN_USER, "conditional-user-role")["authenticatorConfig"]).toBe("chance browser known user");
+    expect(knownUser(r)).toEqual({ condUserRole: KNOWN_USER_ROLE, negate: "false" });
+    expect(shape(r, FORMS)).toEqual([
+      [PASSWORD_FORM, "REQUIRED"],
+      [SECOND_FACTOR, "CONDITIONAL"],
+    ]);
+    // Keycloak's own flow asks for the user name on a page of its own.
+    expect(JSON.stringify(r)).not.toMatch(/auth-username-form|auth-password-form/);
+  });
+
+  it("asks for the one-time code as the first login through a provider does, and lets a user set one up", () => {
+    const r: Json = realm();
+    const code = [
+      ["conditional-user-configured", "REQUIRED"],
+      ["auth-otp-form", "REQUIRED"],
+    ];
+    expect(shape(r, SECOND_FACTOR)).toEqual(code);
+    expect(shape(r, "chance first broker login second factor")).toEqual(code);
+    expect(r["requiredActions"].find((action: Json) => action["alias"] === "CONFIGURE_TOTP")).toMatchObject({ providerId: "CONFIGURE_TOTP", enabled: true });
+  });
+
+  it("gives the users the file creates the role the organization step looks for", () => {
+    const r: Json = realm();
+    expect(KNOWN_USER_ROLE).toBe(`default-roles-${r["realm"]}`);
+    expect(admin(r)["realmRoles"]).toEqual(["platform-admin", KNOWN_USER_ROLE]);
+    // A service account never opens a login page.
+    expect(r["users"].filter((user: Json) => user["serviceAccountClientId"] !== undefined).every((user: Json) => user["realmRoles"] === undefined)).toBe(true);
+  });
+
+  const weakened: Weakening[] = [
+    ["Keycloak's own browser flow, by naming none", (r) => delete r["browserFlow"], /^browserFlow must be "chance browser" \(Keycloak's own flow asks for the user name alone .*; has: none\)$/],
+    ["Keycloak's own browser flow, by its name", (r) => (r["browserFlow"] = "browser"), /^browserFlow must be "chance browser" \(.*; has: browser\)$/],
+    ["a file without the browser flow", (r) => withoutFlow(r, BROWSER_FLOW), /^browser flow "chance browser": must be defined in the file as a top-level flow with providerId basic-flow$/],
+    ["the browser flow as a subflow of something", (r) => (flowOf(r, BROWSER_FLOW)["topLevel"] = false), /^browser flow "chance browser": must be defined in the file as a top-level flow/],
+    ["a subflow the file does not define", (r) => withoutFlow(r, FORMS), /^browser flow "chance browser": the subflow "chance browser forms" must be defined in the file$/],
+    ["a subflow inside itself", (r) => stepsOf(r, SECOND_FACTOR).push(subflow(FORMS, "REQUIRED", 30)), /^browser flow "chance browser": the subflow "chance browser forms" contains itself$/],
+    ["the user name asked alone", (r) => (stepOf(r, FORMS, PASSWORD_FORM)["authenticator"] = "auth-username-form"), /the step auth-username-form is not allowed \(only auth-cookie, .*asks for the user name alone\)$/],
+    ["the user name and the password on two pages", (r) => (stepOf(r, FORMS, PASSWORD_FORM)["authenticator"] = "auth-username-form"), /the user name and the password are asked on one page, once/],
+    ["the password asked twice", (r) => stepsOf(r, FORMS).push(step(PASSWORD_FORM, "REQUIRED", 30)), /the user name and the password are asked on one page, once/],
+    ["the password form as one way of several", (r) => (stepOf(r, FORMS, PASSWORD_FORM)["requirement"] = "ALTERNATIVE"), /auth-username-password-form, REQUIRED, in a top-level ALTERNATIVE subflow/],
+    ["the password form at the top of the flow", (r) => stepsOf(r, BROWSER_FLOW).splice(3, 1, step(PASSWORD_FORM, "REQUIRED", 40)), /auth-username-password-form, REQUIRED, in a top-level ALTERNATIVE subflow/],
+    ["a step nobody wrote a rule for", (r) => stepsOf(r, BROWSER_FLOW).push(step("auth-spnego", "ALTERNATIVE", 25)), /^browser flow "chance browser": the step auth-spnego is not allowed/],
+    ["a step nobody wrote a rule for, switched off", (r) => stepsOf(r, BROWSER_FLOW).push(step("auth-spnego", "DISABLED", 25)), /the step auth-spnego is not allowed/],
+    ["a login without the session cookie", (r) => stepsOf(r, BROWSER_FLOW).shift(), /the session cookie \(auth-cookie\) must be a top-level step, once, ALTERNATIVE$/],
+    ["the session cookie as the only way in", (r) => (stepOf(r, BROWSER_FLOW, "auth-cookie")["requirement"] = "REQUIRED"), /the session cookie \(auth-cookie\) must be a top-level step/],
+    ["the session cookie inside a subflow", (r) => stepsOf(r, FORMS).unshift(...stepsOf(r, BROWSER_FLOW).splice(0, 1)), /the session cookie \(auth-cookie\) must be a top-level step/],
+    [
+      "Keycloak's organization step for a user nobody knows yet",
+      (r) => stepsOf(r, KNOWN_USER).shift(),
+      /^browser flow "chance browser": the organization step runs once and only for a user the session already knows: .*conditional-user-role "default-roles-chance", REQUIRED$/,
+    ],
+    ["the organization step outside its condition", (r) => (subflowStep(r, ORGANIZATION, KNOWN_USER)["requirement"] = "REQUIRED"), /the organization step runs once and only for a user the session already knows/],
+    ["the known-user condition turned around", (r) => (knownUser(r)["negate"] = "true"), /only for a user the session already knows/],
+    ["the known-user condition on a role few hold", (r) => (knownUser(r)["condUserRole"] = "platform-admin"), /only for a user the session already knows/],
+    ["the condition without its settings", (r) => delete r["authenticatorConfig"], /only for a user the session already knows/],
+    ["the condition as one way of several", (r) => (stepOf(r, KNOWN_USER, "conditional-user-role")["requirement"] = "ALTERNATIVE"), /only for a user the session already knows/],
+    ["a login that never asks for the organization", (r) => stepsOf(r, KNOWN_USER).pop(), /the organization step runs once and only for a user/],
+    ["the organization step switched off", (r) => (stepOf(r, KNOWN_USER, "organization")["requirement"] = "DISABLED"), /the organization step runs once and only for a user/],
+    [
+      "the organization asked after the password, in the same login",
+      (r) => {
+        stepsOf(r, BROWSER_FLOW).splice(2, 1);
+        stepsOf(r, FORMS).push(subflow(KNOWN_USER, "CONDITIONAL", 30));
+      },
+      /the order is the cookie, then the organization of a known user, then the user name and password in a subflow of their own$/,
+    ],
+    ["the password form before the organization", (r) => (subflowStep(r, BROWSER_FLOW, ORGANIZATION)["priority"] = 50), /the order is the cookie, then the organization of a known user/],
+    ["the organization before the session cookie", (r) => (subflowStep(r, BROWSER_FLOW, ORGANIZATION)["priority"] = 5), /the order is the cookie, then the organization of a known user/],
+    ["a login without the one-time code", (r) => stepsOf(r, FORMS).pop(), /after the password, a CONDITIONAL subflow with conditional-user-configured and auth-otp-form, both REQUIRED, asks for the one-time code of a user who has one$/],
+    ["the one-time code switched off", (r) => (subflowStep(r, FORMS, SECOND_FACTOR)["requirement"] = "DISABLED"), /asks for the one-time code of a user who has one/],
+    ["the one-time code asked before the password", (r) => (subflowStep(r, FORMS, SECOND_FACTOR)["priority"] = 5), /asks for the one-time code of a user who has one/],
+    ["the one-time code as one way of several", (r) => (stepOf(r, SECOND_FACTOR, "auth-otp-form")["requirement"] = "ALTERNATIVE"), /asks for the one-time code of a user who has one/],
+    [
+      "the platform admin without the default role",
+      (r) => (admin(r)["realmRoles"] = ["platform-admin"]),
+      /^user \$\{PLATFORM_ADMIN_USERNAME\}: must hold the realm role "default-roles-chance" \(an import gives no default role/,
+    ],
+    ["another user of the file without the default role", (r) => r["users"].push({ username: "support", enabled: true }), /^user support: must hold the realm role "default-roles-chance"/],
+  ];
+
+  it.each(weakened)("the check refuses %s", (_name, change, expected) => expectProblem(change, expected));
 });
 
 describe("Google login", () => {
@@ -1036,5 +1152,45 @@ describe("the image", () => {
     for (const base of bases) expect(base).toMatch(/^quay\.io\/keycloak\/keycloak:\d+\.\d+\.\d+@sha256:[0-9a-f]{64}$/);
     expect(dockerfile).toContain("realm/chance-realm.json /opt/keycloak/data/import/");
     expect(dockerfile).toMatch(/CMD \["start", "--optimized", "--import-realm"\]/);
+  });
+
+  it("holds the login theme the realm names, whose only page is the organization picker", () => {
+    const login = `themes/${LOGIN_THEME}/login`;
+    expect(realm()["loginTheme"]).toBe(LOGIN_THEME);
+    expect(read("Dockerfile")).toMatch(/^COPY --chown=1000:0 themes\/ \/opt\/keycloak\/themes\/$/m);
+    expect(read(".dockerignore")).toMatch(/^!themes\/$/m);
+    const properties = read(`${login}/theme.properties`);
+    expect(properties).toMatch(/^parent=keycloak\.v2$/m);
+
+    const picker = read(`${login}/select-organization.ftl`);
+    // Keycloak's organization step reads the button's name and value back.
+    expect(picker).toContain('name="kc.org" value="${organization.alias!}"');
+    // The two attributes the tenants service writes; without them the tenant id shows.
+    expect(picker).toContain("(organization.attributes.displayName)![]");
+    expect(picker).toContain('((organization.attributes.status)![])?seq_contains("suspended")');
+    expect(picker).toContain("<#else>${organization.name!}</#if>");
+    // An unset property renders as nothing and would leave a suspended organization looking like the others.
+    expect(picker).toContain("${properties.kcOrganizationSuspendedClass!}");
+    expect(properties).toMatch(/^kcOrganizationSuspendedClass=\S+$/m);
+    // Tenant names are user input.
+    expect(picker).not.toContain("no_esc");
+    // A suspended organization is marked, never switched off (ADR-066).
+    expect(picker).not.toMatch(/\bdisabled\b|aria-disabled|DisabledClass/);
+    const messages = read(`${login}/messages/messages_en.properties`);
+    for (const key of ["organizationSelectTitle", "organizationSuspended"]) {
+      expect(picker, key).toContain(`msg("${key}")`);
+      expect(messages, key).toMatch(new RegExp(`^${key}=\\S`, "m"));
+    }
+  });
+
+  it("runs on a read-only file system with a tmp folder of its own, under compose and in the chart", () => {
+    const compose = read("compose.yaml");
+    expect(read("Dockerfile")).toMatch(/^USER 1000$/m);
+    expect(compose).toMatch(/^ {4}read_only: true$/m);
+    // Owned by the user of the image: Keycloak keeps the gzip copies of theme resources there.
+    expect(compose).toMatch(/^ {6}- \/opt\/keycloak\/data\/tmp:uid=1000,gid=0,mode=0770$/m);
+    const deployment = read("helm/templates/deployment.yaml");
+    expect(deployment).toMatch(/- name: keycloak-tmp\n\s+mountPath: \/opt\/keycloak\/data\/tmp\n/);
+    expect(deployment).toMatch(/- name: keycloak-tmp\n\s+emptyDir:/);
   });
 });

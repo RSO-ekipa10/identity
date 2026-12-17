@@ -1,9 +1,11 @@
 {
   "realm": "chance",
   "displayName": "Chance",
+  "loginTheme": "chance",
   "enabled": true,
   "organizationsEnabled": true,
   "sslRequired": "external",
+  "browserFlow": "chance browser",
   "registrationAllowed": true,
   "registrationFlow": "chance registration",
   "firstBrokerLoginFlow": "chance first broker login",
@@ -67,7 +69,72 @@
     { "alias": "CONFIGURE_RECOVERY_AUTHN_CODES", "name": "Recovery Authentication Codes", "providerId": "CONFIGURE_RECOVERY_AUTHN_CODES", "enabled": true, "defaultAction": false, "priority": 130 },
     { "alias": "update_user_locale", "name": "Update User Locale", "providerId": "update_user_locale", "enabled": true, "defaultAction": false, "priority": 1000 }
   ],
+  "authenticatorConfig": [
+    {
+      "alias": "chance browser known user",
+      "config": {
+        "condUserRole": "default-roles-chance",
+        "negate": "false"
+      }
+    }
+  ],
   "authenticationFlows": [
+    {
+      "alias": "chance browser",
+      "description": "Browser login: the session cookie, a provider, or the user name and password on one page. The organization is picked only in a session that is signed in, so nothing about an account shows before its password",
+      "providerId": "basic-flow",
+      "topLevel": true,
+      "builtIn": false,
+      "authenticationExecutions": [
+        { "authenticator": "auth-cookie", "authenticatorFlow": false, "requirement": "ALTERNATIVE", "priority": 10 },
+        { "authenticator": "identity-provider-redirector", "authenticatorFlow": false, "requirement": "ALTERNATIVE", "priority": 20 },
+        { "authenticatorFlow": true, "flowAlias": "chance browser organization", "requirement": "ALTERNATIVE", "priority": 30 },
+        { "authenticatorFlow": true, "flowAlias": "chance browser forms", "requirement": "ALTERNATIVE", "priority": 40 }
+      ]
+    },
+    {
+      "alias": "chance browser organization",
+      "description": "The organization of a session that is signed in and asks for the organization scope",
+      "providerId": "basic-flow",
+      "topLevel": false,
+      "builtIn": false,
+      "authenticationExecutions": [
+        { "authenticatorFlow": true, "flowAlias": "chance browser organization of a known user", "requirement": "CONDITIONAL", "priority": 10 }
+      ]
+    },
+    {
+      "alias": "chance browser organization of a known user",
+      "description": "Only for a user the session cookie has named: every user holds default-roles-chance. Without a user, Keycloak's organization step would ask for the user name alone and answer with that user's organizations",
+      "providerId": "basic-flow",
+      "topLevel": false,
+      "builtIn": false,
+      "authenticationExecutions": [
+        { "authenticator": "conditional-user-role", "authenticatorConfig": "chance browser known user", "authenticatorFlow": false, "requirement": "REQUIRED", "priority": 10 },
+        { "authenticator": "organization", "authenticatorFlow": false, "requirement": "ALTERNATIVE", "priority": 20 }
+      ]
+    },
+    {
+      "alias": "chance browser forms",
+      "description": "The user name and the password on one page, then the one-time code of a user who has one",
+      "providerId": "basic-flow",
+      "topLevel": false,
+      "builtIn": false,
+      "authenticationExecutions": [
+        { "authenticator": "auth-username-password-form", "authenticatorFlow": false, "requirement": "REQUIRED", "priority": 10 },
+        { "authenticatorFlow": true, "flowAlias": "chance browser second factor", "requirement": "CONDITIONAL", "priority": 20 }
+      ]
+    },
+    {
+      "alias": "chance browser second factor",
+      "description": "The one-time code of a user who has set one up",
+      "providerId": "basic-flow",
+      "topLevel": false,
+      "builtIn": false,
+      "authenticationExecutions": [
+        { "authenticator": "conditional-user-configured", "authenticatorFlow": false, "requirement": "REQUIRED", "priority": 10 },
+        { "authenticator": "auth-otp-form", "authenticatorFlow": false, "requirement": "REQUIRED", "priority": 20 }
+      ]
+    },
     {
       "alias": "chance registration",
       "description": "Sign-up: the form alone. The address is proven by the mailed link before the account gets a password",
@@ -433,7 +500,7 @@
       "firstName": "Platform",
       "lastName": "Admin",
       "enabled": true,
-      "realmRoles": ["platform-admin"],
+      "realmRoles": ["platform-admin", "default-roles-chance"],
       "requiredActions": ["UPDATE_PASSWORD"],
       "credentials": [
         {

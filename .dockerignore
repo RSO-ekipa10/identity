@@ -1,3 +1,4 @@
 *
 !realm/
+!themes/
 !docker-entrypoint.sh

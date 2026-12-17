@@ -19,6 +19,8 @@ FROM quay.io/keycloak/keycloak:26.8.2@sha256:3879c623248408de29a5303178b5816c77e
 COPY --from=build /opt/keycloak/ /opt/keycloak/
 COPY --chown=1000:0 realm/chance-realm.json /opt/keycloak/data/import/chance-realm.json
 COPY --chown=1000:0 --chmod=0555 docker-entrypoint.sh /opt/keycloak/bin/docker-entrypoint.sh
+# Keycloak reads a theme folder when it runs, so the build stage above does not need it.
+COPY --chown=1000:0 themes/ /opt/keycloak/themes/
 
 # TLS stops at the gateway; it passes the original host and scheme on in X-Forwarded-* headers. The metrics options
 # repeat the build stage: start --optimized does not apply a build option that differs from what was built.

@@ -17,6 +17,12 @@ export const RETIRED_ROLES: readonly string[] = ["tenant-admin", "trader"];
 export const API_AUDIENCE = "chance";
 
 /**
+ * The login theme in themes/. It changes one page of Keycloak's: the organization picker shows each organization's
+ * readable name and marks a suspended one, where Keycloak's own shows the tenant id and nothing else.
+ */
+export const LOGIN_THEME = "chance";
+
+/**
  * The client scope that puts the organization and the member's groups into a token, requested as
  * "chance-organization:<alias>". The built-in "organization" scope cannot get the group mapper through the realm file
  * (an import creates a scope by name, and the built-in one exists already), so this scope holds both mappers and the
@@ -25,6 +31,22 @@ export const API_AUDIENCE = "chance";
 export const ORGANIZATION_SCOPE = "chance-organization";
 const MEMBERSHIP_MAPPER = "oidc-organization-membership-mapper";
 const GROUP_MAPPER = "oidc-organization-group-membership-mapper";
+
+/**
+ * The realm's browser login. While organizations are on, Keycloak's own flow asks for the user name alone, and the
+ * page after it tells too much: the organizations of a member of several, and, by the register link it shows only for
+ * an unknown name, whether an account exists. Here the user name and the password share one page, and the
+ * organization is picked only in a session that is signed in. Keycloak 26.8.2 cannot pick it right after the password:
+ * its organization step does nothing for a user who is not signed in yet, and the login would fail.
+ */
+export const BROWSER_FLOW = "chance browser";
+/**
+ * The condition of the organization step: a user the session cookie has named. Keycloak gives every user it creates
+ * the realm's default role; an import does not, so the file lists the role on the users it creates.
+ */
+export const KNOWN_USER_ROLE = "default-roles-chance";
+/** The only steps of the browser login; another one needs a rule of its own here first. */
+const BROWSER_STEPS = ["auth-cookie", "identity-provider-redirector", "conditional-user-role", "organization", "auth-username-password-form", "conditional-user-configured", "auth-otp-form"];
 
 /** The only admin roles of the tenants service account (least privilege). */
 export const TENANTS_ADMIN_ROLES = ["manage-organizations", "manage-users", "view-users", "query-users", "view-realm"];
@@ -230,8 +252,14 @@ const flowNamed = (realm: Realm, alias: unknown): Record<string, unknown> | unde
 /** A flow's own steps, a subflow counting as one. */
 const stepsIn = (flow: Record<string, unknown> | undefined): Record<string, unknown>[] => list(flow?.["authenticationExecutions"]).filter(isRecord);
 
+/** The settings of a step that names a config ("authenticatorConfig"); none when it names nothing the file has. */
+function settingsOf(realm: Realm, alias: unknown): Record<string, unknown> {
+  const config = typeof alias === "string" ? list(realm["authenticatorConfig"]).filter(isRecord).find((candidate) => candidate["alias"] === alias) : undefined;
+  return isRecord(config?.["config"]) ? config["config"] : {};
+}
+
 /** An authenticator of a flow, with the flow that holds it and the subflow steps that lead there, outermost first. */
-type Step = { authenticator: string; requirement: unknown; priority: unknown; flow: string; via: Record<string, unknown>[] };
+type Step = { authenticator: string; requirement: unknown; priority: unknown; config: unknown; flow: string; via: Record<string, unknown>[] };
 
 /** The authenticators of a flow with every subflow opened. A subflow the file lacks, or one inside itself, is a problem. */
 function stepsOf(realm: Realm, alias: string, where: string, problems: string[], via: Record<string, unknown>[] = [], open: string[] = [alias]): Step[] {
@@ -242,7 +270,7 @@ function stepsOf(realm: Realm, alias: string, where: string, problems: string[],
   }
   return stepsIn(flow).flatMap((step): Step[] => {
     if (step["authenticatorFlow"] !== true) {
-      return [{ authenticator: shown(step["authenticator"]), requirement: step["requirement"], priority: step["priority"], flow: alias, via }];
+      return [{ authenticator: shown(step["authenticator"]), requirement: step["requirement"], priority: step["priority"], config: step["authenticatorConfig"], flow: alias, via }];
     }
     const subflow = shown(step["flowAlias"]);
     if (open.includes(subflow)) {
@@ -256,6 +284,33 @@ function stepsOf(realm: Realm, alias: string, where: string, problems: string[],
 /** Whether Keycloak can reach the step at all, and whether it does so for every user (no condition on the way). */
 const reachable = (step: Step): boolean => step.requirement !== "DISABLED" && step.via.every((parent) => parent["requirement"] !== "DISABLED");
 const unconditional = (step: Step): boolean => step.via.every((parent) => parent["requirement"] === "REQUIRED" || parent["requirement"] === "ALTERNATIVE");
+
+/**
+ * Whether a flow asks for the one-time code after that password step: in a CONDITIONAL subflow of the password's own
+ * flow and later than the password, with the condition conditional-user-configured and auth-otp-form, each once and
+ * REQUIRED. An account without a code skips the subflow; one with a code cannot.
+ */
+function asksCodeAfter(password: Step | undefined, steps: Step[]): boolean {
+  const running = (authenticator: string) => steps.filter((step) => step.authenticator === authenticator && reachable(step));
+  const [condition, ...moreConditions] = running("conditional-user-configured");
+  const [code, ...moreCodes] = running("auth-otp-form");
+  const gate = code?.via.at(-1);
+  return (
+    password !== undefined &&
+    condition !== undefined &&
+    code !== undefined &&
+    moreConditions.length + moreCodes.length === 0 &&
+    condition.requirement === "REQUIRED" &&
+    code.requirement === "REQUIRED" &&
+    condition.flow === code.flow &&
+    code.via.length === password.via.length + 1 &&
+    password.via.every((parent, depth) => parent === code.via[depth]) &&
+    gate?.["requirement"] === "CONDITIONAL" &&
+    typeof gate["priority"] === "number" &&
+    typeof password.priority === "number" &&
+    gate["priority"] > password.priority
+  );
+}
 
 /** The realm's own texts for the English pages and mails; a key that is missing keeps Keycloak's text. */
 function englishTexts(realm: Realm): Record<string, unknown> {
@@ -598,10 +653,7 @@ function checkRegistrationSetsPasswordAfterVerification(realm: Realm, problems: 
     problems.push(`${where}: the sign-up form must hold the step ${PASSWORD_STEP} once, REQUIRED (with verifyEmail on it gives the new account UPDATE_PASSWORD, so the password follows the mailed link)`);
     return;
   }
-  const configAlias = passwordStep["authenticatorConfig"];
-  const config = configAlias === undefined ? undefined : list(realm["authenticatorConfig"]).filter(isRecord).find((candidate) => candidate["alias"] === configAlias);
-  const options = isRecord(config?.["config"]) ? config["config"] : {};
-  if (String(options[ALWAYS_SET_PASSWORD]).toLowerCase() === "true") {
+  if (String(settingsOf(realm, passwordStep["authenticatorConfig"])[ALWAYS_SET_PASSWORD]).toLowerCase() === "true") {
     problems.push(`${where}: the step ${PASSWORD_STEP} must not set ${ALWAYS_SET_PASSWORD} (a password typed into the form still opens the account after the owner of the address followed the mailed link)`);
   }
 }
@@ -790,6 +842,73 @@ function checkPasswordReset(realm: Realm, problems: string[]): void {
 }
 
 /**
+ * The browser login: the session cookie, then the organization of a user the cookie has named, then the user name and
+ * the password on one page with the one-time code after them. Nothing about an account shows before its password.
+ */
+function checkBrowserFlow(realm: Realm, problems: string[]): void {
+  const bound = realm["browserFlow"];
+  if (bound !== BROWSER_FLOW) {
+    problems.push(`browserFlow must be "${BROWSER_FLOW}" (Keycloak's own flow asks for the user name alone and then shows that user's organizations; has: ${shown(bound)})`);
+  }
+  const where = `browser flow "${BROWSER_FLOW}"`;
+  const top = flowNamed(realm, BROWSER_FLOW);
+  if (top?.["topLevel"] !== true || top["providerId"] !== "basic-flow") {
+    problems.push(`${where}: must be defined in the file as a top-level flow with providerId basic-flow`);
+    return;
+  }
+  const steps = stepsOf(realm, BROWSER_FLOW, where, problems);
+  for (const step of steps.filter((candidate) => !BROWSER_STEPS.includes(candidate.authenticator))) {
+    problems.push(`${where}: the step ${step.authenticator} is not allowed (only ${BROWSER_STEPS.join(", ")}; auth-username-form, for one, asks for the user name alone)`);
+  }
+  const running = (authenticator: string) => steps.filter((step) => step.authenticator === authenticator && reachable(step));
+  // Where a step comes in the top-level flow: its own priority there, or that of the outermost subflow around it.
+  const place = (step: Step | undefined): number => {
+    const priority = step === undefined ? undefined : step.via.length > 0 ? step.via[0]?.["priority"] : step.priority;
+    return typeof priority === "number" ? priority : Number.NaN;
+  };
+
+  const [cookie, ...moreCookies] = running("auth-cookie");
+  if (!cookie || moreCookies.length > 0 || cookie.via.length > 0 || cookie.requirement !== "ALTERNATIVE") {
+    problems.push(`${where}: the session cookie (auth-cookie) must be a top-level step, once, ALTERNATIVE`);
+  }
+  const [password, ...morePasswords] = running("auth-username-password-form");
+  if (!password || morePasswords.length > 0 || password.requirement !== "REQUIRED" || password.via.length !== 1 || password.via[0]?.["requirement"] !== "ALTERNATIVE") {
+    problems.push(`${where}: the user name and the password are asked on one page, once (auth-username-password-form, REQUIRED, in a top-level ALTERNATIVE subflow)`);
+  }
+
+  // Without a user, Keycloak's organization step asks for the user name alone and answers with that user's organizations.
+  const [organization, ...moreOrganizations] = running("organization");
+  const condition = running("conditional-user-role").find((step) => step.flow === organization?.flow);
+  const settings = settingsOf(realm, condition?.config);
+  const forKnownUser =
+    organization !== undefined &&
+    moreOrganizations.length === 0 &&
+    organization.via.length === 2 &&
+    organization.via[0]?.["requirement"] === "ALTERNATIVE" &&
+    organization.via[1]?.["requirement"] === "CONDITIONAL" &&
+    condition?.requirement === "REQUIRED" &&
+    settings["condUserRole"] === KNOWN_USER_ROLE &&
+    String(settings["negate"]).toLowerCase() !== "true";
+  if (!forKnownUser) {
+    problems.push(`${where}: the organization step runs once and only for a user the session already knows: in a top-level ALTERNATIVE subflow, inside it a CONDITIONAL subflow with conditional-user-role "${KNOWN_USER_ROLE}", REQUIRED`);
+  }
+  // A signed-in session has to reach the organization before the password form, which would ask it to sign in again.
+  // After the password, in the same login, the step does nothing and the login fails.
+  if (!(place(cookie) < place(organization) && place(organization) < place(password)) || organization?.via[0] === password?.via[0]) {
+    problems.push(`${where}: the order is the cookie, then the organization of a known user, then the user name and password in a subflow of their own`);
+  }
+  if (!asksCodeAfter(password, steps)) {
+    problems.push(`${where}: after the password, a CONDITIONAL subflow with conditional-user-configured and auth-otp-form, both REQUIRED, asks for the one-time code of a user who has one`);
+  }
+
+  for (const user of list(realm["users"]).filter(isRecord).filter((candidate) => candidate["serviceAccountClientId"] === undefined)) {
+    if (!strings(user["realmRoles"]).includes(KNOWN_USER_ROLE)) {
+      problems.push(`user ${shown(user["username"])}: must hold the realm role "${KNOWN_USER_ROLE}" (an import gives no default role, and without it a signed-in session is asked for the password again)`);
+    }
+  }
+}
+
+/**
  * The first login through a provider: the realm's own flow, also as the default of a provider added later, with only
  * the steps listed above. An account that exists is linked after its own password and no other way.
  */
@@ -834,25 +953,7 @@ function checkFirstBrokerLoginFlow(realm: Realm, problems: string[]): void {
   if (!inOrder) {
     problems.push(`${where}: an existing account is linked only after idp-confirm-link and then idp-username-password-form, each once and REQUIRED, in one subflow (the person confirms, then signs in with that account's password)`);
   }
-  // The code is asked in a subflow of its own, right below the password's flow and after the password.
-  const [condition, ...moreConditions] = running("conditional-user-configured");
-  const [code, ...moreCodes] = running("auth-otp-form");
-  const gate = code?.via.at(-1);
-  const afterPassword =
-    password !== undefined &&
-    condition !== undefined &&
-    code !== undefined &&
-    moreConditions.length + moreCodes.length === 0 &&
-    condition.requirement === "REQUIRED" &&
-    code.requirement === "REQUIRED" &&
-    condition.flow === code.flow &&
-    code.via.length === password.via.length + 1 &&
-    password.via.every((parent, depth) => parent === code.via[depth]) &&
-    gate?.["requirement"] === "CONDITIONAL" &&
-    typeof gate["priority"] === "number" &&
-    typeof password.priority === "number" &&
-    gate["priority"] > password.priority;
-  if (!afterPassword) {
+  if (!asksCodeAfter(password, steps)) {
     problems.push(`${where}: after the password, a CONDITIONAL subflow with conditional-user-configured and auth-otp-form, both REQUIRED, asks for the account's one-time code (a provider login would otherwise get past the account's second factor)`);
   }
 }
@@ -956,6 +1057,9 @@ export function checkRealm(realm: Realm): string[] {
   if (realm["realm"] !== "chance") problems.push('the realm must be called "chance"');
   if (realm["enabled"] !== true) problems.push("the realm must be enabled");
   if (realm["organizationsEnabled"] !== true) problems.push("organizations must be on (the tenant is an organization, ADR-033)");
+  if (realm["loginTheme"] !== LOGIN_THEME) {
+    problems.push(`loginTheme must be "${LOGIN_THEME}" (its organization picker shows readable names and marks a suspended organization; has: ${shown(realm["loginTheme"])})`);
+  }
   if (realm["sslRequired"] !== "external" && realm["sslRequired"] !== "all") problems.push("sslRequired must be external or all");
   if (realm["bruteForceProtected"] !== true) problems.push("brute-force protection must be on");
   const policy = realm["passwordPolicy"];
@@ -1004,6 +1108,7 @@ export function checkRealm(realm: Realm): string[] {
   checkUserProfile(realm, problems);
   checkDescriptions(realm, problems);
   checkPasswordReset(realm, problems);
+  checkBrowserFlow(realm, problems);
   checkFirstBrokerLoginFlow(realm, problems);
   checkGoogleLogin(realm, problems);
 

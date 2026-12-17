@@ -27,7 +27,8 @@ type Json = Record<string, any>;
 
 let environment: StartedDockerComposeEnvironment | undefined;
 
-async function tokenFor(realm: string, form: Record<string, string>): Promise<string> {
+/** The token endpoint's whole answer: the access token and, for a user, the refresh token. */
+async function tokensFor(realm: string, form: Record<string, string>): Promise<Json> {
   const response = await fetch(`${BASE}/realms/${realm}/protocol/openid-connect/token`, {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
@@ -35,8 +36,10 @@ async function tokenFor(realm: string, form: Record<string, string>): Promise<st
   });
   const body = (await response.json()) as Json;
   if (!response.ok) throw new Error(`no token from ${realm}: ${response.status} ${JSON.stringify(body)}`);
-  return body["access_token"] as string;
+  return body;
 }
+
+const tokenFor = async (realm: string, form: Record<string, string>): Promise<string> => (await tokensFor(realm, form))["access_token"] as string;
 
 /** What the tenants service gets with its client credentials. */
 const tenantsToken = () => tokenFor("chance", { grant_type: "client_credentials", client_id: "tenants", client_secret: LOCAL.tenantsSecret });
@@ -87,8 +90,8 @@ function oneTimeCode(secret: string): string {
 }
 
 /** Creates the organization of a tenant as the tenants service does (alias = tenant id) and returns its id. */
-async function createOrganization(tenants: string, tenantId: string): Promise<string> {
-  expect((await api(tenants, "POST", "/organizations", { name: tenantId, alias: tenantId, description: "Acme", enabled: true })).status).toBe(201);
+async function createOrganization(tenants: string, tenantId: string, more: Json = {}): Promise<string> {
+  expect((await api(tenants, "POST", "/organizations", { name: tenantId, alias: tenantId, description: "Acme", enabled: true, ...more })).status).toBe(201);
   const found = (await api(tenants, "GET", `/organizations?search=${tenantId}&exact=true`)).json as Json[];
   expect(found).toHaveLength(1);
   return found[0]?.["id"] as string;
@@ -169,13 +172,41 @@ async function browserClient(clientId: string): Promise<void> {
   expect(created.status).toBe(201);
 }
 
-/** Signs a person in at that address. Keycloak asks for the user name and the password on one page or on two. */
+/** The same with the web client's scopes and audience mapper, so its tokens carry what the web app's carry. */
+async function clientLikeWeb(clientId: string, flows: Json = { standardFlowEnabled: true, redirectUris: [REDIRECT_URI] }): Promise<void> {
+  const realm = JSON.parse(readFileSync(new URL("../../realm/chance-realm.json", import.meta.url), "utf8")) as Json;
+  const web = (realm["clients"] as Json[]).find((client) => client["clientId"] === "web") ?? {};
+  const client = { clientId, publicClient: true, ...flows, defaultClientScopes: web["defaultClientScopes"], protocolMappers: web["protocolMappers"] };
+  expect((await api(await masterToken(), "POST", "/clients", client)).status).toBe(201);
+}
+
+/** The scope the web app signs in with; it appends ":<alias>" to ask for one organization. */
+const SIGN_IN_SCOPE = "openid profile email chance-organization";
+
+/** Redeems the code of a redirect back to the client. */
+function redeem(clientId: string, location: string | null): Promise<Json> {
+  const code = new URL(location ?? REDIRECT_URI).searchParams.get("code") ?? "";
+  return tokensFor("chance", { grant_type: "authorization_code", client_id: clientId, code, redirect_uri: REDIRECT_URI });
+}
+
+/** The aliases of the organizations an access token names. */
+const organizationsIn = (tokens: Json): string[] => Object.keys(claims(tokens["access_token"] as string)["organization"] ?? {});
+
+/** The buttons of the organization picker by the alias each submits: the label as served, switched off, marked suspended. */
+function pickerButtons(html: string): Record<string, { label: string; disabled: boolean; marked: boolean }> {
+  const buttons = [...html.matchAll(/<button([^>]*)>\s*<span class="([^"]*)">([^<]*)<\/span>/g)].filter(([, tag = ""]) => tag.includes('name="kc.org"'));
+  return Object.fromEntries(
+    buttons.map(([, tag = "", spanClass = "", label = ""]) => [
+      /\svalue="([^"]*)"/.exec(tag)?.[1] ?? "",
+      { label: label.trim(), disabled: /\s(aria-)?disabled(\s|=|$)/.test(tag), marked: spanClass.split(" ").includes("pf-v5-u-danger-color-100") },
+    ]),
+  );
+}
+
+/** Signs a person in at that address: the user name and the password go to the one page that asks for both. */
 async function signIn(open: Browser, url: string, username: string, password: string): Promise<Page> {
-  let page = await follow(open, await open(url));
-  for (let forms = 0; forms < 2 && page.status === 200 && page.html.includes('id="kc-form-login"'); forms += 1) {
-    page = await follow(open, await open(formAction(page.html), { username, password }));
-  }
-  return page;
+  const login = await follow(open, await open(url));
+  return follow(open, await open(formAction(login.html), { username, password }));
 }
 
 /** Keycloak's sign-up page as the web app opens it (prompt=create). */
@@ -233,6 +264,17 @@ describe("the imported realm", () => {
     expect((await fetch(`${BASE}/health/ready`)).status).toBe(404);
   });
 
+  it("serves the login page's style sheets compressed, which needs a tmp folder it can write", async () => {
+    const login = await browser()(authorizeUrl("web", { code_challenge: "integration-test-challenge-0123456789-abcdefghij", code_challenge_method: "S256" }));
+    const sheets = [...login.html.matchAll(/href="(\/resources\/[^"]+\.css)"/g)].map(([, path = ""]) => path);
+    expect(sheets.length).toBeGreaterThan(0);
+    for (const path of sheets) {
+      const sheet = await fetch(`${BASE}${path}`, { headers: { "accept-encoding": "gzip" } });
+      expect(sheet.status, path).toBe(200);
+      expect(sheet.headers.get("content-encoding"), path).toBe("gzip");
+    }
+  });
+
   it("serves its metrics for Prometheus on the management port and nowhere else, with request histograms", async () => {
     // One request first: the request series exist only once something was served.
     await fetch(`${BASE}/realms/chance/.well-known/openid-configuration`);
@@ -258,7 +300,12 @@ describe("the imported realm", () => {
     const credentials = (await api(admin, "GET", `/users/${user?.["id"]}/credentials`)).json as Json[];
     expect(credentials.map((credential) => credential["type"])).toEqual(["password"]);
     const roles = (await api(admin, "GET", `/users/${user?.["id"]}/role-mappings/realm`)).json as Json[];
-    expect(roles.map((role) => role["name"])).toContain("platform-admin");
+    // The default role is the realm file's doing: an import gives a user only the roles the file lists, as the
+    // tenants service account shows, which the file lists without it.
+    expect(roles.map((role) => role["name"]).sort()).toEqual(["default-roles-chance", "platform-admin"]);
+    const [account] = (await api(admin, "GET", "/users?username=service-account-tenants&exact=true")).json as Json[];
+    const accountRoles = (await api(admin, "GET", `/users/${account?.["id"]}/role-mappings/realm`)).json as Json[];
+    expect(accountRoles.map((role) => role["name"])).not.toContain("default-roles-chance");
   });
 
   it("has the placeholders filled in, also where they are part of a longer value", async () => {
@@ -677,6 +724,153 @@ describe("a user's own e-mail address", () => {
   });
 });
 
+describe("the browser login", () => {
+  const PASSWORD = "Integration-test-1";
+  /** A user who is a member of the organizations of those tenants. */
+  const memberOf = async (username: string, tenantIds: string[]): Promise<void> => {
+    const userId = await createUser(await masterToken(), username);
+    const tenants = await tenantsToken();
+    for (const tenantId of tenantIds) {
+      const organizationId = await createOrganization(tenants, tenantId);
+      expect((await api(tenants, "POST", `/organizations/${organizationId}/members`, userId)).status).toBe(201);
+    }
+  };
+
+  it("runs the realm's own flow and puts Google, the sign-up and the password reset on its one page", async () => {
+    expect(((await api(await masterToken(), "GET", "")).json as Json)["browserFlow"]).toBe("chance browser");
+    const login = await browser()(authorizeUrl("web", { code_challenge: "integration-test-challenge-0123456789-abcdefghij", code_challenge_method: "S256" }));
+    expect(login.status).toBe(200);
+    for (const field of ["username", "password"]) expect(login.html, field).toMatch(new RegExp(`<input[^>]*name="${field}"`));
+    expect(login.html).toMatch(/<a[^>]*id="social-google"/);
+    expect(login.html).toContain("/login-actions/registration");
+    expect(login.html).toContain("/login-actions/reset-credentials");
+  });
+
+  it("asks for the password before it shows anything about the account", async () => {
+    const username = `first-${randomUUID().slice(0, 8)}`;
+    await memberOf(username, [randomUUID(), randomUUID()]);
+    const clientId = `it-${username}`;
+    await clientLikeWeb(clientId);
+
+    // Keycloak's own flow asks for the user name alone and answers with that member's organizations, or tells by the
+    // register link whether the account exists. A member of two organizations and a name nobody has must look alike.
+    const pagesFor = async (name: string) => {
+      const open = browser();
+      const login = await open(authorizeUrl(clientId, { scope: SIGN_IN_SCOPE }));
+      const alone = await open(formAction(login.html), { username: name, password: "" });
+      const wrong = await open(formAction(alone.html), { username: name, password: "Not-the-password-1" });
+      return [login, alone, wrong].map(({ status, html }) => ({
+        status,
+        password: html.includes('name="password"'),
+        picker: html.includes('name="kc.org"'),
+        register: html.includes("/login-actions/registration"),
+        refused: html.includes("Invalid username or password."),
+      }));
+    };
+    const member = await pagesFor(username);
+    expect(member[0]).toEqual({ status: 200, password: true, picker: false, register: true, refused: false });
+    expect(member.slice(1)).toEqual([1, 2].map(() => ({ status: 200, password: true, picker: false, register: true, refused: true })));
+    expect(await pagesFor(`nobody-${randomUUID().slice(0, 8)}`)).toEqual(member);
+  });
+
+  it("gives a member of one organization that organization in the first token, without a picker", async () => {
+    const tenantId = randomUUID();
+    const username = `single-${tenantId.slice(0, 8)}`;
+    await memberOf(username, [tenantId]);
+    const clientId = `it-${username}`;
+    await clientLikeWeb(clientId);
+
+    const signedIn = await signIn(browser(), authorizeUrl(clientId, { scope: SIGN_IN_SCOPE }), username, PASSWORD);
+    expect(signedIn.status).toBe(302);
+    expect(organizationsIn(await redeem(clientId, signedIn.location))).toEqual([tenantId]);
+  });
+
+  it("leaves the organization out of the first token of a member of several, and lets the signed-in session pick it", async () => {
+    const [first, second] = [randomUUID(), randomUUID()];
+    const username = `picker-${first.slice(0, 8)}`;
+    await memberOf(username, [first, second]);
+    const clientId = `it-${username}`;
+    await clientLikeWeb(clientId);
+
+    // The password first. Keycloak 26.8.2 cannot ask for the organization in the same login, so the token names
+    // none, which is what tells a client to ask once more.
+    const open = browser();
+    const login = await open(authorizeUrl(clientId, { scope: SIGN_IN_SCOPE }));
+    expect(login.html).not.toContain(first);
+    const signedIn = await open(formAction(login.html), { username, password: PASSWORD });
+    expect(signedIn.status).toBe(302);
+    expect(organizationsIn(await redeem(clientId, signedIn.location))).toEqual([]);
+
+    // Asked once more in the signed-in session: the picker, and no password.
+    const picker = await open(authorizeUrl(clientId, { scope: SIGN_IN_SCOPE }));
+    expect(picker.status).toBe(200);
+    expect(picker.html).not.toContain('name="password"');
+    expect(Object.keys(pickerButtons(picker.html)).sort()).toEqual([first, second].sort());
+    const picked = await open(formAction(picker.html), { "kc.org": second });
+    expect(picked.status).toBe(302);
+    const tokens = await redeem(clientId, picked.location);
+    expect(organizationsIn(tokens)).toEqual([second]);
+    const renewed = await tokensFor("chance", { grant_type: "refresh_token", client_id: clientId, refresh_token: tokens["refresh_token"] as string });
+    expect(organizationsIn(renewed)).toEqual([second]);
+
+    // A switch names the organization: the session answers with the code and no page.
+    const switched = await open(authorizeUrl(clientId, { scope: `${SIGN_IN_SCOPE}:${first}` }));
+    expect(switched.status).toBe(302);
+    expect(organizationsIn(await redeem(clientId, switched.location))).toEqual([first]);
+  });
+
+  it("names the organizations in the picker, marks a suspended one and still signs in to it", async () => {
+    expect(((await api(await masterToken(), "GET", "")).json as Json)["loginTheme"]).toBe("chance");
+    const [active, suspended, unnamed] = [randomUUID(), randomUUID(), randomUUID()];
+    const username = `names-${active.slice(0, 8)}`;
+    const userId = await createUser(await masterToken(), username);
+    const tenants = await tenantsToken();
+    // The attributes as the tenants service writes them; an organization from before them has none. A suspended
+    // organization stays enabled. A tenant's name is user input, so one of them needs escaping.
+    for (const [tenantId, more] of [
+      [active, { attributes: { displayName: ["Acme & <Sons>"], status: ["active"] } }],
+      [suspended, { attributes: { displayName: ["Sleepy Ltd"], status: ["suspended"] } }],
+      [unnamed, {}],
+    ] as const) {
+      const organizationId = await createOrganization(tenants, tenantId, more);
+      expect((await api(tenants, "POST", `/organizations/${organizationId}/members`, userId)).status).toBe(201);
+    }
+    const clientId = `it-${username}`;
+    await clientLikeWeb(clientId);
+
+    const open = browser();
+    expect((await signIn(open, authorizeUrl(clientId, { scope: SIGN_IN_SCOPE }), username, PASSWORD)).status).toBe(302);
+    const picker = await open(authorizeUrl(clientId, { scope: SIGN_IN_SCOPE }));
+    expect(picker.html).toContain("Choose an organization");
+    expect(pickerButtons(picker.html)).toEqual({
+      [active]: { label: "Acme &amp; &lt;Sons&gt;", disabled: false, marked: false },
+      [suspended]: { label: "Sleepy Ltd (suspended)", disabled: false, marked: true },
+      [unnamed]: { label: unnamed, disabled: false, marked: false },
+    });
+    const picked = await open(formAction(picker.html), { "kc.org": suspended });
+    expect(picked.status).toBe(302);
+    expect(organizationsIn(await redeem(clientId, picked.location))).toEqual([suspended]);
+  });
+
+  it("asks a user who has a one-time code for it after the password", async () => {
+    const username = `code-${randomUUID().slice(0, 8)}`;
+    const otpSecret = "integration-test-otp"; // hooks:allow local test value
+    await createUser(await masterToken(), username, { otpSecret });
+    const clientId = `it-${username}`;
+    await browserClient(clientId);
+
+    const open = browser();
+    const codePage = await signIn(open, authorizeUrl(clientId), username, PASSWORD);
+    expect(codePage.status).toBe(200);
+    expect(codePage.html).toMatch(/name="otp"/);
+    const wrong = await open(formAction(codePage.html), { otp: "000000" });
+    expect(wrong.html).toContain("Invalid authenticator code.");
+    const signedIn = await follow(open, await open(formAction(wrong.html), { otp: oneTimeCode(otpSecret) }));
+    expect(signedIn.status).toBe(302);
+    expect(signedIn.location).toMatch(/^http:\/\/localhost:5173\/auth\/callback\?.*code=/);
+  });
+});
+
 describe("the tenants service account", () => {
   it("can do what the tenants service does", async () => {
     const tenants = await tenantsToken();
@@ -805,20 +999,9 @@ describe("a member's access token", () => {
       expect((await api(tenants, "PUT", `/organizations/${organizationId}/groups/${groupId}/members/${userId}`)).status).toBe(204);
     }
 
-    // The web client allows the browser login only, so the test signs in through a client of its own with a password
-    // login and the web client's scopes and audience mapper.
-    const realm = JSON.parse(readFileSync(new URL("../../realm/chance-realm.json", import.meta.url), "utf8")) as Json;
-    const web = (realm["clients"] as Json[]).find((client) => client["clientId"] === "web") ?? {};
+    // The web client allows the browser login only; a password login is the shorter way to a token.
     const clientId = `it-${tenantId.slice(0, 8)}`;
-    const client = await api(admin, "POST", "/clients", {
-      clientId,
-      publicClient: true,
-      standardFlowEnabled: false,
-      directAccessGrantsEnabled: true,
-      defaultClientScopes: web["defaultClientScopes"],
-      protocolMappers: web["protocolMappers"],
-    });
-    expect(client.status).toBe(201);
+    await clientLikeWeb(clientId, { standardFlowEnabled: false, directAccessGrantsEnabled: true });
 
     const tokenIn = async (alias: string): Promise<Json> =>
       claims(
