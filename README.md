@@ -70,10 +70,14 @@ The entrypoint also refuses mail settings that Keycloak would accept at start an
 that is not exactly `true` or `false`, a port outside 1-65535, a sender that is not a bare address, a login without
 TLS or STARTTLS, and both of them at once.
 
+Fixed in the image, not settings: PostgreSQL as the database, health and metrics on the management port 9000
+(`/health/started`, `/health/ready`, `/health/live`, `/metrics`), plain HTTP behind the gateway (`KC_HTTP_ENABLED`,
+`KC_PROXY_HEADERS=xforwarded`) and the local cache of a single replica.
+
 ## Run locally
 
 ```bash
-docker compose up -d --build     # Keycloak at http://localhost:8081 (admin console /admin), health at :9001
+docker compose up -d --build     # Keycloak at http://localhost:8081 (admin console /admin), health and metrics at :9001
 docker compose down -v           # stop it and delete its data
 ```
 
@@ -95,13 +99,29 @@ npm run test:integration         # builds the image and checks the realm on a re
 ```
 
 The integration tests start `compose.yaml` and check what the services rely on: the issuer and its signing keys,
-health on the management port only, the filled-in placeholders, what the `tenants` service account may and may not
+health and metrics on the management port only, the filled-in placeholders, what the `tenants` service account may and may not
 do (organizations, members and their role groups, nothing else) and that its token lacks the audience `chance`, that
 a person who signs up through Keycloak's form gets the verification mail (read back from Mailpit) and has neither a
 verified address nor a password until its link, that
 the tokens of `payments`, `markets`, `market-maker` and `tenants-markets` carry the audience but no right, and that a
 member's access token holds the requested organization with the member's group there, while the role in another
 organization stays out of it.
+
+## Metrics
+
+Keycloak serves Prometheus metrics itself, with its own (Micrometer) names such as `http_server_requests_seconds`.
+
+- **Where.** `GET /metrics` on the management port 9000 of the Pod, next to the health endpoints. The HTTP port 8080
+  answers `/metrics` with 404.
+- **Options.** `KC_METRICS_ENABLED` is a build option, baked into the image; `KC_HTTP_METRICS_HISTOGRAMS_ENABLED` adds
+  the `_bucket` series of the request durations, which percentiles need. The `Dockerfile` sets both in both stages.
+- **Discovery.** The Pod carries `prometheus.io/scrape: "true"`, `prometheus.io/port: "9000"` and
+  `prometheus.io/path: /metrics`. The chart sets them, and `podAnnotations` refuses keys that start with
+  `prometheus.io/`.
+- **Not exposed.** The Service lists the HTTP port only, and the gateway routes nothing to port 9000, so neither
+  `/metrics` nor `/health` is reachable from outside the cluster.
+- **NetworkPolicy** (off by default). When it is on, the management port admits only the namespace
+  `networkPolicy.metrics.namespace` (default `monitoring`); the HTTP port's rule stays as it was.
 
 ## A realm imported before e-mail verification
 
