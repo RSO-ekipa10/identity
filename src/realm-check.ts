@@ -146,6 +146,27 @@ export const MAX_LIFESPANS: Readonly<Record<string, number>> = {
 export const VERIFICATION_MAIL_WARNING = "If you did not create this account, do not click the link and ignore this mail";
 const VERIFICATION_MAIL_KEYS = ["emailVerificationBody", "emailVerificationBodyHtml"];
 
+/**
+ * No user changes their own address; an admin does it on request. With UPDATE_EMAIL on, a change goes through a link
+ * mailed to the new address, and that link works in any browser: whoever follows it moves the asking account to the
+ * address and marks it verified. A stranger's account could so take over an address whose owner clicks. Switching the
+ * action off is worse (the forms would change the address in place), so its link is made useless instead: it expires
+ * after a second, and the mail does not carry it.
+ */
+export const UPDATE_EMAIL_LIFESPAN = "actionTokenGeneratedByUserLifespan.update-email";
+export const EMAIL_CHANGE_WARNING = "Nothing was changed, and this mail has no link to follow";
+const EMAIL_CHANGE_KEYS = ["emailUpdateConfirmationBody", "emailUpdateConfirmationBodyHtml"];
+
+/**
+ * The realm attributes of the file, each with its value and what it is for. No other is allowed: an attribute can
+ * change behaviour without a word, as a lifetime per kind of link ("actionTokenGeneratedByUserLifespan.verify-email")
+ * overrides the realm's limit for that link.
+ */
+export const REALM_ATTRIBUTES: Readonly<Record<string, { value: string; why: string }>> = {
+  CreateDefaultClientScopes: { value: "true", why: "an import with client scopes of its own creates none of the built-in ones otherwise" },
+  [UPDATE_EMAIL_LIFESPAN]: { value: "1", why: "one second, so the link of an e-mail change never works: followed in any browser it would move the asking account to that address, verified" },
+};
+
 /** Settings the realm file reads from the environment; docker-entrypoint.sh refuses to start without them. */
 export const REALM_PLACEHOLDERS = [
   "CHANCE_WEB_URL",
@@ -314,10 +335,6 @@ function checkProtocolMappers(name: string, owner: Record<string, unknown>, prob
  * role of one organization into another, so the group mapper never adds them.
  */
 function checkOrganizationScope(realm: Realm, problems: string[]): void {
-  const attributes = isRecord(realm["attributes"]) ? realm["attributes"] : {};
-  if (attributes["CreateDefaultClientScopes"] !== "true") {
-    problems.push('the realm attribute CreateDefaultClientScopes must be "true" (an import with its own client scopes creates none of the built-in ones otherwise)');
-  }
   const scopes = list(realm["clientScopes"]).filter(isRecord);
   for (const other of scopes.filter((scope) => scope["name"] !== ORGANIZATION_SCOPE)) {
     problems.push(`client scope ${String(other["name"])}: not allowed (the realm file defines only "${ORGANIZATION_SCOPE}"; the built-in ones come from CreateDefaultClientScopes)`);
@@ -625,6 +642,46 @@ function checkVerificationMail(realm: Realm, problems: string[]): void {
   }
 }
 
+/** The mail of an e-mail change says that nothing changed and carries no link, in both of its parts. */
+function checkNoEmailChangeByMail(realm: Realm, problems: string[]): void {
+  const texts = englishTexts(realm);
+  for (const key of EMAIL_CHANGE_KEYS) {
+    const text = texts[key];
+    const where = `localizationTexts.en.${key}`;
+    if (typeof text !== "string" || !text.includes(EMAIL_CHANGE_WARNING)) {
+      problems.push(`${where} must say "${EMAIL_CHANGE_WARNING}" (Keycloak's own text asks the reader to follow the link)`);
+    } else if (text.includes("{0}")) {
+      problems.push(`${where} must leave out the link {0} (whoever follows it moves the asking account to that address)`);
+    } else if (text.includes("'")) {
+      problems.push(`${where} must not contain an apostrophe (in a message pattern it starts a quotation and is dropped)`);
+    }
+  }
+}
+
+/** Exactly the attributes of REALM_ATTRIBUTES, with their values. */
+function checkRealmAttributes(realm: Realm, problems: string[]): void {
+  const attributes = isRecord(realm["attributes"]) ? realm["attributes"] : {};
+  for (const [key, { value, why }] of Object.entries(REALM_ATTRIBUTES)) {
+    if (attributes[key] !== value) problems.push(`realm attribute ${key} must be "${value}" (${why}; has: ${shown(attributes[key])})`);
+  }
+  for (const key of Object.keys(attributes).filter((name) => !(name in REALM_ATTRIBUTES))) {
+    problems.push(`realm attribute ${key}: not allowed (only ${Object.keys(REALM_ATTRIBUTES).join(", ")}; a lifetime per kind of link, for one, would override the realm's limit)`);
+  }
+}
+
+/**
+ * One language. The realm's own mail texts are English; in another language Keycloak would send its own, with the
+ * link of an e-mail change and without the warning of the verification mail.
+ */
+function checkLocales(realm: Realm, problems: string[]): void {
+  if (realm["internationalizationEnabled"] !== false) {
+    problems.push(`internationalizationEnabled must be false (the realm's mail texts exist in English only; has: ${shown(realm["internationalizationEnabled"])})`);
+  }
+  const locales = [...strings(realm["supportedLocales"]), ...(realm["defaultLocale"] === undefined || realm["defaultLocale"] === "" ? [] : [shown(realm["defaultLocale"])])];
+  const others = locales.filter((locale) => locale !== "en");
+  if (others.length > 0) problems.push(`supportedLocales and defaultLocale may only name "en" (has: ${others.join(", ")})`);
+}
+
 /**
  * Whoever signs up chooses a password and may forget it: "Forgot Password?" mails the account's address a link that
  * sets a new one, which replaces the old. The flow behind it stays Keycloak's own, whose only proof is that link.
@@ -814,6 +871,9 @@ export function checkRealm(realm: Realm): string[] {
   checkRequiredActions(realm, problems);
   checkLifespans(realm, problems);
   checkVerificationMail(realm, problems);
+  checkNoEmailChangeByMail(realm, problems);
+  checkRealmAttributes(realm, problems);
+  checkLocales(realm, problems);
   checkPasswordReset(realm, problems);
   checkFirstBrokerLoginFlow(realm, problems);
   checkGoogleLogin(realm, problems);

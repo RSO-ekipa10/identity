@@ -39,10 +39,14 @@
   "revokeRefreshToken": true,
   "refreshTokenMaxReuse": 0,
   "attributes": {
-    "CreateDefaultClientScopes": "true"
+    "CreateDefaultClientScopes": "true",
+    "actionTokenGeneratedByUserLifespan.update-email": "1"
   },
+  "internationalizationEnabled": false,
   "localizationTexts": {
     "en": {
+      "emailUpdateConfirmationBody": "Somebody asked to use this address ({1}) for a {2} account. Nothing was changed, and this mail has no link to follow: at {2} an address is changed by the support team, never by mail.\n\nIf the request was yours, {2} asks you to update your e-mail at your next login. Enter your current address there to go on.\n\nIf it was not yours, ignore this mail. An account of your own stays as it is.",
+      "emailUpdateConfirmationBodyHtml": "<p>Somebody asked to use this address ({1}) for a {2} account. Nothing was changed, and this mail has no link to follow: at {2} an address is changed by the support team, never by mail.</p><p>If the request was yours, {2} asks you to update your e-mail at your next login. Enter your current address there to go on.</p><p>If it was not yours, ignore this mail. An account of your own stays as it is.</p>",
       "emailVerificationBody": "Somebody signed up for a {2} account with this e-mail address. If that was you, follow the link below to confirm the address and choose your password.\n\n{0}\n\nThe link works for {3}.\n\nIf you did not create this account, do not click the link and ignore this mail: without the link nobody can use the account.",
       "emailVerificationBodyHtml": "<p>Somebody signed up for a {2} account with this e-mail address. If that was you, follow the link below to confirm the address and choose your password.</p><p><a href=\"{0}\">Confirm the address and choose a password</a></p><p>The link works for {3}.</p><p>If you did not create this account, do not click the link and ignore this mail: without the link nobody can use the account.</p>"
     }

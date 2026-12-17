@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import {
   ALWAYS_SET_PASSWORD,
   CHANCE_FIRST_BROKER_LOGIN_FLOW,
+  EMAIL_CHANGE_WARNING,
   FIRST_BROKER_LOGIN_FLOW,
   GOOGLE_SCOPES,
   GOOGLE_SETTINGS,
@@ -16,6 +17,7 @@ import {
   RESET_CREDENTIALS_FLOW,
   SMTP_SETTINGS,
   TOKEN_CLIENTS,
+  UPDATE_EMAIL_LIFESPAN,
   VERIFICATION_MAIL_WARNING,
   checkRealm,
   placeholdersIn,
@@ -612,6 +614,28 @@ describe("account takeover protections", () => {
     }
   });
 
+  it("lets no user change their own address: the mail of a change says so without a link, and the link would last a second", () => {
+    const r: Json = realm();
+    expect(r["attributes"]).toEqual({ CreateDefaultClientScopes: "true", [UPDATE_EMAIL_LIFESPAN]: "1" });
+    for (const key of ["emailUpdateConfirmationBody", "emailUpdateConfirmationBodyHtml"]) {
+      expect(texts(r)[key], key).toContain(EMAIL_CHANGE_WARNING);
+      expect(texts(r)[key], key).not.toContain("{0}");
+      expect(texts(r)[key], key).not.toContain("'");
+    }
+    expect(r["internationalizationEnabled"]).toBe(false);
+    expect(r["supportedLocales"]).toBeUndefined();
+    expect(r["defaultLocale"]).toBeUndefined();
+  });
+
+  it("takes English named as the only language", () => {
+    const named = mutated((r) => {
+      r["supportedLocales"] = ["en"];
+      r["defaultLocale"] = "en";
+    });
+    expect(named).toEqual([]);
+    expect(mutated((r) => (r["defaultLocale"] = ""))).toEqual([]);
+  });
+
   const weakened: Weakening[] = [
     // T1 and T7: a provider login reaches an account that exists only through that account's password.
     [
@@ -662,6 +686,33 @@ describe("account takeover protections", () => {
     ["T5: no list of required actions, which is Keycloak's defaults with UPDATE_EMAIL off", (r) => delete r["requiredActions"], /^requiredActions must be listed/],
     ["T5: an empty list of required actions", (r) => (r["requiredActions"] = []), /^requiredActions must be listed/],
     ["T5: an UPDATE_EMAIL that changes the address without a mail", (r) => (action(r, "UPDATE_EMAIL")["config"] = { verifyEmail: "false" }), /^required action UPDATE_EMAIL: config\.verifyEmail must not be "false"/],
+    // T5, the other half: the link of a change works in any browser, so no change goes by mail at all.
+    [
+      "T5: a link of an e-mail change that works",
+      (r) => delete r["attributes"][UPDATE_EMAIL_LIFESPAN],
+      /^realm attribute actionTokenGeneratedByUserLifespan\.update-email must be "1" \(one second, so the link of an e-mail change never works: .*; has: none\)$/,
+    ],
+    ["T5: a link of an e-mail change that works for five minutes", (r) => (r["attributes"][UPDATE_EMAIL_LIFESPAN] = "300"), /^realm attribute actionTokenGeneratedByUserLifespan\.update-email must be "1" \(.*; has: 300\)$/],
+    ["T5: the link back in the mail of an e-mail change", (r) => (texts(r)["emailUpdateConfirmationBody"] += " {0}"), /^localizationTexts\.en\.emailUpdateConfirmationBody must leave out the link \{0\}/],
+    [
+      "T5: Keycloak's own mail of an e-mail change",
+      (r) => delete texts(r)["emailUpdateConfirmationBodyHtml"],
+      /^localizationTexts\.en\.emailUpdateConfirmationBodyHtml must say "Nothing was changed, and this mail has no link to follow"/,
+    ],
+    ["T5: a mail of an e-mail change that says nothing of it", (r) => (texts(r)["emailUpdateConfirmationBody"] = "Hello {1}."), /^localizationTexts\.en\.emailUpdateConfirmationBody must say "Nothing was changed/],
+    ["an apostrophe in the mail of an e-mail change", (r) => (texts(r)["emailUpdateConfirmationBodyHtml"] += "<p>That's all.</p>"), /^localizationTexts\.en\.emailUpdateConfirmationBodyHtml must not contain an apostrophe/],
+    // An attribute or a second language would bring back what the rules above took away.
+    [
+      "a lifetime of its own for the verification link",
+      (r) => (r["attributes"]["actionTokenGeneratedByUserLifespan.verify-email"] = "86400"),
+      /^realm attribute actionTokenGeneratedByUserLifespan\.verify-email: not allowed \(only CreateDefaultClientScopes, actionTokenGeneratedByUserLifespan\.update-email; /,
+    ],
+    ["the built-in client scopes switched off", (r) => (r["attributes"]["CreateDefaultClientScopes"] = "false"), /^realm attribute CreateDefaultClientScopes must be "true" \(.*; has: false\)$/],
+    ["no realm attributes", (r) => delete r["attributes"], /^realm attribute actionTokenGeneratedByUserLifespan\.update-email must be "1" \(.*; has: none\)$/],
+    ["other languages switched on", (r) => (r["internationalizationEnabled"] = true), /^internationalizationEnabled must be false \(the realm's mail texts exist in English only; has: true\)$/],
+    ["the languages left to Keycloak's default", (r) => delete r["internationalizationEnabled"], /^internationalizationEnabled must be false \(.*; has: none\)$/],
+    ["a second language", (r) => (r["supportedLocales"] = ["en", "sl"]), /^supportedLocales and defaultLocale may only name "en" \(has: sl\)$/],
+    ["another default language", (r) => (r["defaultLocale"] = "sl"), /^supportedLocales and defaultLocale may only name "en" \(has: sl\)$/],
     ["VERIFY_EMAIL switched off", (r) => (action(r, "VERIFY_EMAIL")["enabled"] = false), /^required action VERIFY_EMAIL: must be listed once, enabled/],
     ["UPDATE_PASSWORD run by another provider", (r) => (action(r, "UPDATE_PASSWORD")["providerId"] = "delete_account"), /^required action UPDATE_PASSWORD: must be listed once, enabled, with the providerId UPDATE_PASSWORD/],
     ["UPDATE_PROFILE listed twice", (r) => r["requiredActions"].push({ ...action(r, "UPDATE_PROFILE") }), /^required action UPDATE_PROFILE: must be listed once/],

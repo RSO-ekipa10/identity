@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { DockerComposeEnvironment, Wait } from "testcontainers";
 import type { StartedDockerComposeEnvironment } from "testcontainers";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { VERIFICATION_MAIL_WARNING } from "../../src/realm-check.js";
+import { EMAIL_CHANGE_WARNING, VERIFICATION_MAIL_WARNING } from "../../src/realm-check.js";
 
 // Starts compose.yaml (the image built from the Dockerfile, with its database and the mail catcher) and checks what
 // the services rely on.
@@ -146,18 +146,30 @@ function formAction(html: string): string {
   return action.replaceAll("&amp;", "&");
 }
 
+const REDIRECT_URI = "http://localhost:5173/auth/callback";
+
+/** The address a client sends the browser to for a login (authorization code flow). */
+const authorizeUrl = (clientId: string, more: Record<string, string> = {}): string =>
+  `${BASE}/realms/chance/protocol/openid-connect/auth?${new URLSearchParams({ client_id: clientId, response_type: "code", scope: "openid", redirect_uri: REDIRECT_URI, ...more }).toString()}`;
+
+/** A public client of a test's own that logs in through the browser as the web app does, without its PKCE. */
+async function browserClient(clientId: string): Promise<void> {
+  const created = await api(await masterToken(), "POST", "/clients", { clientId, publicClient: true, standardFlowEnabled: true, redirectUris: [REDIRECT_URI] });
+  expect(created.status).toBe(201);
+}
+
+/** Signs a person in at that address. Keycloak asks for the user name and the password on one page or on two. */
+async function signIn(open: Browser, url: string, username: string, password: string): Promise<Page> {
+  let page = await follow(open, await open(url));
+  for (let forms = 0; forms < 2 && page.status === 200 && page.html.includes('id="kc-form-login"'); forms += 1) {
+    page = await follow(open, await open(formAction(page.html), { username, password }));
+  }
+  return page;
+}
+
 /** Keycloak's sign-up page as the web app opens it (prompt=create). */
 function signUpPage(open: Browser): Promise<Page> {
-  const query = new URLSearchParams({
-    client_id: "web",
-    response_type: "code",
-    scope: "openid",
-    redirect_uri: "http://localhost:5173/auth/callback",
-    code_challenge: "integration-test-challenge-0123456789-abcdefghij",
-    code_challenge_method: "S256",
-    prompt: "create",
-  });
-  return open(`${BASE}/realms/chance/protocol/openid-connect/auth?${query.toString()}`);
+  return open(authorizeUrl("web", { code_challenge: "integration-test-challenge-0123456789-abcdefghij", code_challenge_method: "S256", prompt: "create" }));
 }
 
 /**
@@ -172,13 +184,18 @@ async function signUp(open: Browser, name: string): Promise<Page & { url: string
   return { ...(await open(url)), url };
 }
 
-/** The link of the newest mail to an address, as the plain part prints it. */
-async function mailedLink(address: string): Promise<{ link: string; text: string; html: string }> {
+/** The newest mail to an address: its plain and its HTML part. */
+async function mailedText(address: string): Promise<{ text: string; html: string }> {
   const [mail] = await mailsTo(address);
   expect(mail, `no mail to ${address}`).toBeDefined();
   const message = (await (await fetch(`${MAILPIT}/message/${mail?.["ID"]}`)).json()) as Json;
-  const link = /http\S+\/login-actions\/action-token\?\S+/.exec(message["Text"] as string)?.[0] ?? "";
-  return { link, text: message["Text"] as string, html: message["HTML"] as string };
+  return { text: message["Text"] as string, html: message["HTML"] as string };
+}
+
+/** The same, with the link the plain part prints. */
+async function mailedLink(address: string): Promise<{ link: string; text: string; html: string }> {
+  const parts = await mailedText(address);
+  return { ...parts, link: /http\S+\/login-actions\/action-token\?\S+/.exec(parts.text)?.[0] ?? "" };
 }
 
 beforeAll(async () => {
@@ -383,7 +400,6 @@ describe("a first login through an identity provider", () => {
   const upstream = `upstream-${id}`;
   const alias = `stand-in-${id}`;
   const clientId = `it-provider-${id}`;
-  const REDIRECT_URI = "http://localhost:5173/auth/callback";
   const AT_PROVIDER = { clientSecret: "stand-in-local-secret", password: "Provider-login-1234" }; // hooks:allow local test values
 
   /** A person as the provider knows them, with an address it has verified. */
@@ -402,8 +418,7 @@ describe("a first login through an identity provider", () => {
 
   /** Asks Keycloak for a login through the provider, signs in there and comes back as far as Keycloak goes by itself. */
   const loginAtProvider = async (open: Browser, username: string): Promise<Page> => {
-    const query = new URLSearchParams({ client_id: clientId, response_type: "code", redirect_uri: REDIRECT_URI, scope: "openid", kc_idp_hint: alias });
-    const providerPage = await follow(open, await open(`${BASE}/realms/chance/protocol/openid-connect/auth?${query.toString()}`));
+    const providerPage = await follow(open, await open(authorizeUrl(clientId, { kc_idp_hint: alias })));
     return follow(open, await open(formAction(providerPage.html), { username, password: AT_PROVIDER.password }));
   };
 
@@ -437,7 +452,7 @@ describe("a first login through an identity provider", () => {
       },
     });
     expect(provider.status).toBe(201);
-    expect((await api(admin, "POST", "/clients", { clientId, publicClient: true, standardFlowEnabled: true, redirectUris: [REDIRECT_URI] })).status).toBe(201);
+    await browserClient(clientId);
   });
 
   it("runs the realm's own flow, for Google and for a provider that names none", async () => {
@@ -499,6 +514,59 @@ describe("a first login through an identity provider", () => {
     const code = new URL(back.location ?? REDIRECT_URI).searchParams.get("code") ?? "";
     const token = await tokenFor("chance", { grant_type: "authorization_code", client_id: clientId, code, redirect_uri: REDIRECT_URI });
     expect(claims(token)["sub"]).toBe(userId);
+  });
+});
+
+describe("a user's own e-mail address", () => {
+  const PASSWORD = "Integration-test-1";
+  const userOf = async (userId: string): Promise<Json> => (await api(await masterToken(), "GET", `/users/${userId}`)).json as Json;
+
+  it("is not changed by mail: the new address gets a text without a link, and the link would live a second", async () => {
+    const realm = (await api(await masterToken(), "GET", "")).json as Json;
+    expect(realm["attributes"]).toMatchObject({ "actionTokenGeneratedByUserLifespan.update-email": "1" });
+    expect(realm["internationalizationEnabled"]).toBe(false);
+
+    const name = `mila-${randomUUID().slice(0, 8)}`;
+    const userId = await createUser(await masterToken(), name);
+    const clientId = `it-${name}`;
+    await browserClient(clientId);
+
+    // What the account console starts when a user wants another address.
+    const open = browser();
+    const form = await signIn(open, authorizeUrl(clientId, { kc_action: "UPDATE_EMAIL" }), name, PASSWORD);
+    expect(form.html).toMatch(/<input[^>]*name="email"/);
+    const wanted = `wanted-${name}@example.com`;
+    expect((await follow(open, await open(formAction(form.html), { email: wanted }))).status).toBe(200);
+
+    const { text, html } = await mailedText(wanted);
+    for (const part of [text, html]) {
+      expect(part).toContain(EMAIL_CHANGE_WARNING);
+      expect(part).not.toContain("/login-actions/action-token");
+    }
+    expect(await userOf(userId)).toMatchObject({ email: `${name}@example.com`, emailVerified: true });
+  });
+
+  it("holds whoever asked for a change at the next login until they enter their current address", async () => {
+    const name = `nika-${randomUUID().slice(0, 8)}`;
+    const userId = await createUser(await masterToken(), name);
+    const clientId = `it-${name}`;
+    await browserClient(clientId);
+    const asking = browser();
+    const form = await signIn(asking, authorizeUrl(clientId, { kc_action: "UPDATE_EMAIL" }), name, PASSWORD);
+    await follow(asking, await asking(formAction(form.html), { email: `wanted-${name}@example.com` }));
+    // Keycloak remembers the address asked for and wants the change finished, which the mail without a link cannot do.
+    expect((await userOf(userId))["attributes"]).toEqual({ "kc.email.pending": [`wanted-${name}@example.com`] });
+
+    const later = browser();
+    const held = await signIn(later, authorizeUrl(clientId), name, PASSWORD);
+    expect(held.status).toBe(200);
+    expect(held.html).toMatch(/<input[^>]*name="email"/);
+    const through = await follow(later, await later(formAction(held.html), { email: `${name}@example.com` }));
+    expect(through.status).toBe(302);
+    expect(through.location).toMatch(/^http:\/\/localhost:5173\/auth\/callback\?.*code=/);
+    const user = await userOf(userId);
+    expect(user).toMatchObject({ email: `${name}@example.com`, emailVerified: true, requiredActions: [] });
+    expect(user["attributes"] ?? {}).toEqual({});
   });
 });
 
