@@ -2,7 +2,15 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { PLATFORM_ADMIN, REALM_PLACEHOLDERS, SMTP_SETTINGS, TOKEN_CLIENTS, checkRealm, placeholdersIn } from "../src/realm-check.js";
+import {
+  PLATFORM_ADMIN,
+  REALM_PLACEHOLDERS,
+  RESET_CREDENTIALS_FLOW,
+  SMTP_SETTINGS,
+  TOKEN_CLIENTS,
+  checkRealm,
+  placeholdersIn,
+} from "../src/realm-check.js";
 import type { Realm } from "../src/realm-check.js";
 
 const read = (file: string): string => readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
@@ -37,6 +45,12 @@ const mutated = (change: (r: Json) => void): string[] => {
   change(copy);
   return checkRealm(copy);
 };
+type Weakening = [name: string, change: (r: Json) => void, expected: RegExp];
+/** The realm with one change must give a problem that matches. */
+const expectProblem = (change: (r: Json) => void, expected: RegExp): void => {
+  const problems = mutated(change);
+  expect(problems.some((problem) => expected.test(problem)), problems.join("\n")).toBe(true);
+};
 
 describe("the realm file", () => {
   it("passes every check", () => {
@@ -51,7 +65,7 @@ describe("the realm file", () => {
 describe("the checks catch a weakened realm", () => {
   const organizationScope = (r: Json): Json => r["clientScopes"][0];
   const tenantsAccount = (r: Json): Json => r["users"].find((u: Json) => u["serviceAccountClientId"] === "tenants");
-  const cases: [string, (r: Json) => void, RegExp][] = [
+  const cases: Weakening[] = [
     ["organizations off", (r) => (r["organizationsEnabled"] = false), /organizations must be on/],
     ["TLS not required", (r) => (r["sslRequired"] = "none"), /sslRequired/],
     ["no brute-force protection", (r) => (r["bruteForceProtected"] = false), /brute-force/],
@@ -210,10 +224,7 @@ describe("the checks catch a weakened realm", () => {
     ["a missing tenants client", (r) => (r["clients"] = r["clients"].filter((c: Json) => c["clientId"] !== "tenants")), /client "tenants" is missing/],
   ];
 
-  it.each(cases)("%s", (_name, change, expected) => {
-    const problems = mutated(change);
-    expect(problems.some((problem) => expected.test(problem)), problems.join("\n")).toBe(true);
-  });
+  it.each(cases)("%s", (_name, change, expected) => expectProblem(change, expected));
 });
 
 describe("the service accounts that only get tokens", () => {
@@ -278,7 +289,7 @@ describe("e-mail verification", () => {
     expect(smtp(r)["fromDisplayName"]).toBe("Chance");
   });
 
-  const weakened: [string, (r: Json) => void, RegExp][] = [
+  const weakened: Weakening[] = [
     ["verification switched off", (r) => (r["verifyEmail"] = false), /^verifyEmail must be true/],
     ["verification left out", (r) => delete r["verifyEmail"], /^verifyEmail must be true/],
     ["verification as the string \"true\"", (r) => (r["verifyEmail"] = "true"), /^verifyEmail must be true/],
@@ -299,13 +310,48 @@ describe("e-mail verification", () => {
     ["another key, even with a placeholder", (r) => (smtp(r)["replyTo"] = "${SMTP_FROM}"), /^smtpServer\.replyTo is not allowed \(only host, .*fromDisplayName\)$/],
   ];
 
-  it.each(weakened)("the check refuses %s", (_name, change, expected) => {
-    const problems = mutated(change);
-    expect(problems.some((problem) => expected.test(problem)), problems.join("\n")).toBe(true);
-  });
+  it.each(weakened)("the check refuses %s", (_name, change, expected) => expectProblem(change, expected));
 
   it("calls a literal host a leak, another setting's placeholder only wrong", () => {
     expect(mutated((r) => (smtp(r)["host"] = "${SMTP_FROM}"))).toContain("smtpServer.host must be the placeholder ${SMTP_HOST}");
+  });
+});
+
+describe("password reset", () => {
+  it("is on, and the flow behind it is Keycloak's own", () => {
+    const r: Json = realm();
+    expect(r["registrationAllowed"]).toBe(true);
+    expect(r["resetPasswordAllowed"]).toBe(true);
+    expect(r["resetCredentialsFlow"]).toBeUndefined();
+    expect(JSON.stringify(r)).not.toContain(`"alias":"${RESET_CREDENTIALS_FLOW}"`);
+  });
+
+  const weakened: Weakening[] = [
+    ["the reset switched off", (r) => (r["resetPasswordAllowed"] = false), /^resetPasswordAllowed must be true while people sign up themselves/],
+    ["the reset left out", (r) => delete r["resetPasswordAllowed"], /^resetPasswordAllowed must be true/],
+    ["the reset as the string \"true\"", (r) => (r["resetPasswordAllowed"] = "true"), /^resetPasswordAllowed must be true/],
+    ["another flow bound for the reset", (r) => (r["resetCredentialsFlow"] = "browser"), /^resetCredentialsFlow must be Keycloak's "reset credentials" or left out \(has: browser\)$/],
+    ["a flow bound that is not even a name", (r) => (r["resetCredentialsFlow"] = { alias: "browser" }), /^resetCredentialsFlow must be .* \(has: \{"alias":"browser"\}\)$/],
+    [
+      "a reset flow of the file's own under Keycloak's name",
+      (r) => (r["authenticationFlows"] = [{ alias: RESET_CREDENTIALS_FLOW, providerId: "basic-flow", topLevel: true, builtIn: false, authenticationExecutions: [] }]),
+      /^authentication flow "reset credentials": must not be defined in the file/,
+    ],
+  ];
+
+  it.each(weakened)("the check refuses %s", (_name, change, expected) => expectProblem(change, expected));
+
+  it("takes the built-in flow named in the file as well", () => {
+    expect(mutated((r) => (r["resetCredentialsFlow"] = RESET_CREDENTIALS_FLOW))).toEqual([]);
+  });
+
+  it("asks for nothing while nobody can sign up", () => {
+    const closed = mutated((r) => {
+      r["registrationAllowed"] = false;
+      r["resetPasswordAllowed"] = false;
+      r["resetCredentialsFlow"] = "browser";
+    });
+    expect(closed).toEqual([]);
   });
 });
 
@@ -323,7 +369,7 @@ describe("the first platform admin", () => {
     expect(REALM_PLACEHOLDERS).toContain("PLATFORM_ADMIN_EMAIL");
   });
 
-  const incomplete: [string, (r: Json) => void, RegExp][] = [
+  const incomplete: Weakening[] = [
     ["without an address", (r) => delete admin(r)["email"], /^platform admin: email must be the placeholder \$\{PLATFORM_ADMIN_EMAIL\}/],
     ["with an address written into the file", (r) => (admin(r)["email"] = "admin@example.com"), /^platform admin: email must be the placeholder/],
     ["with the mail sender as its address", (r) => (admin(r)["email"] = "${SMTP_FROM}"), /^platform admin: email must be the placeholder/],
@@ -337,10 +383,7 @@ describe("the first platform admin", () => {
     ["under a fixed user name", (r) => (admin(r)["username"] = "root"), /^platform admin: no user is named \$\{PLATFORM_ADMIN_USERNAME\}$/],
   ];
 
-  it.each(incomplete)("the check refuses one %s", (_name, change, expected) => {
-    const problems = mutated(change);
-    expect(problems.some((problem) => expected.test(problem)), problems.join("\n")).toBe(true);
-  });
+  it.each(incomplete)("the check refuses one %s", (_name, change, expected) => expectProblem(change, expected));
 });
 
 describe("the image", () => {

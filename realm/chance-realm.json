@@ -8,6 +8,7 @@
   "registrationEmailAsUsername": false,
   "loginWithEmailAllowed": true,
   "duplicateEmailsAllowed": false,
+  "resetPasswordAllowed": true,
   "verifyEmail": true,
   "smtpServer": {
     "host": "${SMTP_HOST}",

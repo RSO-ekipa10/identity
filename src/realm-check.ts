@@ -60,6 +60,9 @@ const SMTP_FIXED_KEYS = ["fromDisplayName"];
 /** A literal here would be a relay's address or login in a tracked file. */
 const SMTP_PRIVATE_KEYS = ["host", "user", "password"];
 
+/** Keycloak's built-in flow behind "Forgot Password?": it mails the account's address a link that sets a new password. */
+export const RESET_CREDENTIALS_FLOW = "reset credentials";
+
 /** Settings the realm file reads from the environment; docker-entrypoint.sh refuses to start without them. */
 export const REALM_PLACEHOLDERS = [
   "CHANCE_WEB_URL",
@@ -93,6 +96,12 @@ export function placeholdersIn(realm: Realm): string[] {
 }
 
 const isPlaceholder = (value: unknown): boolean => typeof value === "string" && /^\$\{[A-Z][A-Z0-9_]*\}$/.test(value);
+
+/** A value as a problem message prints it: a string bare, a missing one as "none", anything else as JSON. */
+const shown = (value: unknown): string => (typeof value === "string" ? value : value === undefined ? "none" : JSON.stringify(value));
+
+/** The authentication flows the file defines; Keycloak adds its built-in ones at import. */
+const flowsIn = (realm: Realm): Record<string, unknown>[] => list(realm["authenticationFlows"]).filter(isRecord);
 
 function client(realm: Realm, clientId: string): Record<string, unknown> | undefined {
   return list(realm["clients"]).filter(isRecord).find((candidate) => candidate["clientId"] === clientId);
@@ -398,6 +407,25 @@ function checkEmailVerification(realm: Realm, problems: string[]): void {
   }
 }
 
+/**
+ * Whoever signs up chooses a password and may forget it: "Forgot Password?" mails the account's address a link that
+ * sets a new one, which replaces the old. The flow behind it stays Keycloak's own, whose only proof is that link.
+ */
+function checkPasswordReset(realm: Realm, problems: string[]): void {
+  // Without sign-up an admin creates every account and resets its password too.
+  if (realm["registrationAllowed"] !== true) return;
+  if (realm["resetPasswordAllowed"] !== true) {
+    problems.push("resetPasswordAllowed must be true while people sign up themselves (a forgotten password would otherwise need an admin)");
+  }
+  const bound = realm["resetCredentialsFlow"];
+  if (bound !== undefined && bound !== RESET_CREDENTIALS_FLOW) {
+    problems.push(`resetCredentialsFlow must be Keycloak's "${RESET_CREDENTIALS_FLOW}" or left out (has: ${shown(bound)})`);
+  }
+  if (flowsIn(realm).some((flow) => flow["alias"] === RESET_CREDENTIALS_FLOW)) {
+    problems.push(`authentication flow "${RESET_CREDENTIALS_FLOW}": must not be defined in the file (an import would replace Keycloak's flow, which resets a password only through the mailed link)`);
+  }
+}
+
 /** Returns every problem of the realm file; an empty list means it passes. */
 export function checkRealm(realm: Realm): string[] {
   const problems: string[] = [];
@@ -442,6 +470,7 @@ export function checkRealm(realm: Realm): string[] {
   checkPlatformAdmin(realm, problems);
   checkAdminClientsCarryNoAudience(realm, problems);
   checkEmailVerification(realm, problems);
+  checkPasswordReset(realm, problems);
 
   const used = placeholdersIn(realm);
   for (const name of used) if (!REALM_PLACEHOLDERS.includes(name)) problems.push(`placeholder ${name} is not in REALM_PLACEHOLDERS`);
