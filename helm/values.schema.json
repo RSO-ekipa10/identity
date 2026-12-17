@@ -62,6 +62,11 @@
         }
       },
       "properties": {
+        "PLATFORM_ADMIN_USERNAME": {
+          "type": "string",
+          "pattern": "^[^@]+$",
+          "description": "The user profile's pattern for user names; the realm import does not apply the profile"
+        },
         "SMTP_PORT": { "type": "string", "pattern": "^[0-9]{1,5}$" },
         "SMTP_SSL": { "$ref": "#/definitions/switch" },
         "SMTP_STARTTLS": { "$ref": "#/definitions/switch" },

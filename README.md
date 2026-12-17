@@ -78,7 +78,7 @@ the chart's ConfigMap and the secret ones from the Secret `identity-env` (organi
 | `MARKET_MAKER_CLIENT_SECRET` | **yes** | Secret of the client `market-maker` (the same value as the market maker's client secret) |
 | `MARKETS_CLIENT_SECRET` | **yes** | Secret of the client `markets` (the same value as the markets service's client secret) |
 | `TENANTS_MARKETS_CLIENT_SECRET` | **yes** | Secret of the client `tenants-markets` (the same value as the tenants service's `MARKETS_ADMISSION_CLIENT_SECRET`) |
-| `PLATFORM_ADMIN_USERNAME` | no | User name of the first platform admin |
+| `PLATFORM_ADMIN_USERNAME` | no | User name of the first platform admin, without `@` (`platform-admin`). The user profile refuses `@` in every user name, but the import does not apply the profile, so the entrypoint and the chart's schema refuse it here with the profile's pattern `^[^@]+$`. Addresses sign in too: an address as this name would count as taken, and its owner's sign-up would be refused as an existing account |
 | `PLATFORM_ADMIN_PASSWORD` | **yes** | Its temporary password; the first login asks for a new one |
 | `PLATFORM_ADMIN_EMAIL` | **yes** (a person's address, kept out of the tracked files) | Its e-mail address, the address alone (`platform-admin@example.com`). Imported as verified, so Keycloak never mails it to check it. The real address is a line `PLATFORM_ADMIN_EMAIL=<address>` of the organization secret `IDENTITY_ENV`, never a value in `helm/values-prod.yaml`: the chart keeps the key empty because its schema requires it, and the Deployment lists the Secret after the ConfigMap in `envFrom`, so the Secret's value wins. Without that line Keycloak does not start |
 | `SMTP_HOST` | no | Host of the mail relay that sends the verification mails (`mailpit` locally). Empty in the chart until a relay is chosen, so Keycloak does not start |
@@ -93,7 +93,8 @@ the chart's ConfigMap and the secret ones from the Secret `identity-env` (organi
 The entrypoint also refuses mail settings that Keycloak would accept at start and fail on at the first mail: a switch
 that is not exactly `true` or `false`, a port outside 1-65535, a sender that is not a bare address, a login without
 TLS or STARTTLS, and both of them at once. It checks the platform admin's address the same way, because an address
-that is imported as verified is never tested by a mail.
+that is imported as verified is never tested by a mail, and refuses an `@` in the admin's user name, which the
+import would take past the user profile.
 
 Fixed in the image, not settings: PostgreSQL as the database, health and metrics on the management port 9000
 (`/health/started`, `/health/ready`, `/health/live`, `/metrics`), plain HTTP behind the gateway (`KC_HTTP_ENABLED`,
@@ -168,7 +169,7 @@ T1, T2, T3, T5 and T9 on a real Keycloak, with a second realm standing in for Go
 | T6 | A provider linked from a signed-in session (account console, *Linked accounts*) | Needs a session of that account with its role `manage-account` or `manage-account-links` | Left as it is: a way to stay for whoever is in already, not a way in. Without `manage-account` no user would have an account console |
 | T7 | Google with the platform admin's address | The first-login flow finds the admin by its address | The admin's password, as for every account. *Forgot Password?* on that page mails the admin's address, so whoever reads that mailbox and holds a Google account with the address can link it |
 | T8 | A service that trusts `email_verified` | The claim is `true` once the address was verified, by the mailed link or by Google (`trustEmail`) | Unchanged: the rows above keep a verified address with its owner. The tenants service lets only a verified address create an organization |
-| T9 | Somebody signs up under the user name a person's first Google login would get, or with that person's address as the user name | `idp-create-user-if-unique` looks for an account by the address and then by the user name the new account would take from the provider; a match sends the login to *Account already exists* for an account that is not the person's | Google users are named `google.<Google's id of the account>`, and the user profile refuses `@` in a user name, so a sign-up can take neither the address nor a name somebody could guess |
+| T9 | Somebody signs up under the user name a person's first Google login would get, or with that person's address as the user name | `idp-create-user-if-unique` looks for an account by the address and then by the user name the new account would take from the provider; a match sends the login to *Account already exists* for an account that is not the person's | Google users are named `google.<Google's id of the account>`, and the user profile refuses `@` in a user name, so a sign-up can take neither the address nor a name somebody could guess. The one user the import brings in, the platform admin, gets its name from `PLATFORM_ADMIN_USERNAME`, which the entrypoint and the chart refuse with `@` |
 
 What stays open:
 
@@ -219,7 +220,8 @@ a mailed link, no password or no one-time code, a provider mapper that hands out
 `@` in a user name, a description longer than Keycloak's column, a browser login that asks for the user name alone
 or for the organization of a user it does not know yet, ...), and they run `docker-entrypoint.sh` with the settings it
 must refuse: a missing one, mail settings that would fail at the first mail, a platform admin's address that is none,
-a missing Google client.
+a platform admin's user name with `@`, a missing Google client. A further test keeps the pattern of the entrypoint
+and of the chart's schema for that name equal to the user profile's.
 
 The integration tests start `compose.yaml` and check what the services rely on: the issuer and its signing keys,
 health and metrics on the management port only, the filled-in placeholders, what the `tenants` service account may
