@@ -63,6 +63,30 @@ const SMTP_PRIVATE_KEYS = ["host", "user", "password"];
 /** Keycloak's built-in flow behind "Forgot Password?": it mails the account's address a link that sets a new password. */
 export const RESET_CREDENTIALS_FLOW = "reset credentials";
 
+/**
+ * Google as a second way to log in, next to the password (identity brokering). The OAuth client is made in the Google
+ * Cloud Console at deploy, so its id and secret come from the environment. Keycloak's provider "google" knows Google's
+ * endpoints and issuer itself and fails the import on another issuer, so the config holds the client, the scopes and
+ * the sync mode and nothing else.
+ */
+export const GOOGLE_PROVIDER = "google";
+export const GOOGLE_SETTINGS: Readonly<Record<string, string>> = {
+  clientId: "GOOGLE_CLIENT_ID",
+  clientSecret: "GOOGLE_CLIENT_SECRET",
+};
+export const GOOGLE_SCOPES: readonly string[] = ["openid", "email", "profile"];
+/** The profile comes from Google at the first login only; FORCE would overwrite the account's address at every login. */
+const GOOGLE_SYNC_MODE = "IMPORT";
+const GOOGLE_CONFIG_KEYS = [...Object.keys(GOOGLE_SETTINGS), "defaultScope", "syncMode"];
+
+/**
+ * Keycloak's built-in flow for the first login through a provider. For an address or user name that an account holds
+ * already it asks that account's owner before it links the two. A flow of this name in the file would replace it.
+ */
+export const FIRST_BROKER_LOGIN_FLOW = "first broker login";
+/** The step that links a provider's login to an existing account without asking anybody. */
+const AUTO_LINK_STEP = "idp-auto-link";
+
 /** Settings the realm file reads from the environment; docker-entrypoint.sh refuses to start without them. */
 export const REALM_PLACEHOLDERS = [
   "CHANCE_WEB_URL",
@@ -75,6 +99,7 @@ export const REALM_PLACEHOLDERS = [
   "PLATFORM_ADMIN_PASSWORD",
   "PLATFORM_ADMIN_EMAIL",
   ...Object.values(SMTP_SETTINGS),
+  ...Object.values(GOOGLE_SETTINGS),
 ];
 
 /** The first platform admin as the realm file names it; both values come from the environment. */
@@ -426,6 +451,77 @@ function checkPasswordReset(realm: Realm, problems: string[]): void {
   }
 }
 
+/** Switches of the Google provider that stay off, each with what it would do when on. */
+const GOOGLE_OFF: Readonly<Record<string, string>> = {
+  hideOnLogin: "the login page offers Google next to the password form",
+  linkOnly: "Google could then only be linked to an account, never log anybody in",
+  authenticateByDefault: "every login would go to Google, past the password form",
+  storeToken: "Google's tokens are not kept",
+  addReadTokenRoleOnCreate: "Google's tokens are not kept, so nobody needs a role to read them",
+};
+
+/**
+ * Google login: one provider, Google, on the login page next to the password form, with its client from the
+ * environment. trustEmail makes an address that Google has verified count as verified here, so a Google user needs no
+ * verification mail. The first login of a Google user runs Keycloak's first-login flow, which the file neither replaces
+ * nor copies with a step that links silently.
+ */
+function checkGoogleLogin(realm: Realm, problems: string[]): void {
+  const providers = list(realm["identityProviders"]);
+  const isGoogle = (provider: unknown): provider is Record<string, unknown> => isRecord(provider) && provider["alias"] === GOOGLE_PROVIDER;
+  for (const other of providers.filter((provider) => !isGoogle(provider))) {
+    const name = isRecord(other) ? shown(other["alias"]) : "that is not an object";
+    problems.push(`identity provider ${name}: not allowed (the only one is "${GOOGLE_PROVIDER}"; another provider needs rules of its own first)`);
+  }
+  const where = `identity provider ${GOOGLE_PROVIDER}`;
+  const googles = providers.filter(isGoogle);
+  const google = googles[0];
+  if (!google || googles.length > 1) {
+    problems.push(`${where}: exactly one is required (has: ${googles.length})`);
+    return;
+  }
+  if (google["providerId"] !== "google") {
+    problems.push(`${where}: providerId must be "google" (Keycloak's own Google provider, which sets Google's endpoints and issuer; has: ${shown(google["providerId"])})`);
+  }
+  if (google["enabled"] !== true) problems.push(`${where}: must be enabled`);
+  if (google["trustEmail"] !== true) {
+    problems.push(`${where}: trustEmail must be true (an address Google has verified counts as verified, without a second mail from us)`);
+  }
+  for (const [key, why] of Object.entries(GOOGLE_OFF)) {
+    if (google[key] === true) problems.push(`${where}: ${key} must be off (${why})`);
+  }
+  const after = google["postBrokerLoginFlowAlias"];
+  if (after !== undefined && after !== "") problems.push(`${where}: postBrokerLoginFlowAlias must be left out (has: ${shown(after)})`);
+
+  const config = isRecord(google["config"]) ? google["config"] : {};
+  for (const [key, setting] of Object.entries(GOOGLE_SETTINGS)) {
+    const expected = `\${${setting}}`;
+    if (config[key] === expected) continue;
+    const literal = config[key] !== undefined && !isPlaceholder(config[key]);
+    problems.push(`${where}: config.${key} must be the placeholder ${expected}${literal ? " (a literal puts the Google client into a tracked file)" : ""}`);
+  }
+  const scopes = typeof config["defaultScope"] === "string" ? config["defaultScope"].split(/\s+/).filter(Boolean) : [];
+  if ([...scopes].sort().join(" ") !== [...GOOGLE_SCOPES].sort().join(" ")) {
+    problems.push(`${where}: config.defaultScope must be "${GOOGLE_SCOPES.join(" ")}", in any order (has: ${shown(config["defaultScope"])})`);
+  }
+  if (config["syncMode"] !== GOOGLE_SYNC_MODE) {
+    problems.push(`${where}: config.syncMode must be "${GOOGLE_SYNC_MODE}" (FORCE would overwrite the account's address from Google at every login; has: ${shown(config["syncMode"])})`);
+  }
+  for (const key of Object.keys(config).filter((name) => !GOOGLE_CONFIG_KEYS.includes(name))) {
+    problems.push(`${where}: config.${key} is not allowed (only ${GOOGLE_CONFIG_KEYS.join(", ")})`);
+  }
+
+  for (const flow of flowsIn(realm)) {
+    const alias = shown(flow["alias"]);
+    if (alias === FIRST_BROKER_LOGIN_FLOW) {
+      problems.push(`authentication flow "${alias}": must not be defined in the file (an import would replace Keycloak's flow, which asks the owner of an existing account before it links a provider to it)`);
+    }
+    if (list(flow["authenticationExecutions"]).filter(isRecord).some((step) => step["authenticator"] === AUTO_LINK_STEP)) {
+      problems.push(`authentication flow "${alias}": the step ${AUTO_LINK_STEP} is not allowed (it links a provider's login to an existing account without asking its owner)`);
+    }
+  }
+}
+
 /** Returns every problem of the realm file; an empty list means it passes. */
 export function checkRealm(realm: Realm): string[] {
   const problems: string[] = [];
@@ -471,6 +567,7 @@ export function checkRealm(realm: Realm): string[] {
   checkAdminClientsCarryNoAudience(realm, problems);
   checkEmailVerification(realm, problems);
   checkPasswordReset(realm, problems);
+  checkGoogleLogin(realm, problems);
 
   const used = placeholdersIn(realm);
   for (const name of used) if (!REALM_PLACEHOLDERS.includes(name)) problems.push(`placeholder ${name} is not in REALM_PLACEHOLDERS`);

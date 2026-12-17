@@ -56,7 +56,8 @@
             "TENANTS_MARKETS_CLIENT_SECRET",
             "PLATFORM_ADMIN_PASSWORD",
             "SMTP_USER",
-            "SMTP_PASSWORD"
+            "SMTP_PASSWORD",
+            "GOOGLE_CLIENT_SECRET"
           ]
         }
       },
@@ -78,7 +79,8 @@
         "SMTP_FROM",
         "SMTP_SSL",
         "SMTP_STARTTLS",
-        "SMTP_AUTH"
+        "SMTP_AUTH",
+        "GOOGLE_CLIENT_ID"
       ]
     },
     "resources": { "type": "object" },

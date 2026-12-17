@@ -5,6 +5,8 @@ set -euo pipefail
 
 # The mail login is required like the rest, also where the server takes none (SMTP_AUTH=false ignores it): left empty
 # against a real relay, Keycloak would start, look healthy and fail at the first verification mail.
+# The Google client exists only once somebody made it for a deploy; a machine without one sets two stand-ins, and
+# Google then turns its button away while every other login works.
 required=(
   KC_DB_URL
   KC_DB_USERNAME
@@ -29,6 +31,8 @@ required=(
   SMTP_AUTH
   SMTP_USER
   SMTP_PASSWORD
+  GOOGLE_CLIENT_ID
+  GOOGLE_CLIENT_SECRET
 )
 
 refuse() {

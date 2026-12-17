@@ -3,6 +3,9 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
+  FIRST_BROKER_LOGIN_FLOW,
+  GOOGLE_SCOPES,
+  GOOGLE_SETTINGS,
   PLATFORM_ADMIN,
   REALM_PLACEHOLDERS,
   RESET_CREDENTIALS_FLOW,
@@ -44,6 +47,10 @@ const mutated = (change: (r: Json) => void): string[] => {
   const copy: Json = realm();
   change(copy);
   return checkRealm(copy);
+};
+/** A top-level flow as a change might add it to the file. */
+const addFlow = (r: Json, alias: string, ...steps: Json[]): void => {
+  r["authenticationFlows"] = [...(r["authenticationFlows"] ?? []), { alias, providerId: "basic-flow", topLevel: true, builtIn: false, authenticationExecutions: steps }];
 };
 type Weakening = [name: string, change: (r: Json) => void, expected: RegExp];
 /** The realm with one change must give a problem that matches. */
@@ -332,11 +339,7 @@ describe("password reset", () => {
     ["the reset as the string \"true\"", (r) => (r["resetPasswordAllowed"] = "true"), /^resetPasswordAllowed must be true/],
     ["another flow bound for the reset", (r) => (r["resetCredentialsFlow"] = "browser"), /^resetCredentialsFlow must be Keycloak's "reset credentials" or left out \(has: browser\)$/],
     ["a flow bound that is not even a name", (r) => (r["resetCredentialsFlow"] = { alias: "browser" }), /^resetCredentialsFlow must be .* \(has: \{"alias":"browser"\}\)$/],
-    [
-      "a reset flow of the file's own under Keycloak's name",
-      (r) => (r["authenticationFlows"] = [{ alias: RESET_CREDENTIALS_FLOW, providerId: "basic-flow", topLevel: true, builtIn: false, authenticationExecutions: [] }]),
-      /^authentication flow "reset credentials": must not be defined in the file/,
-    ],
+    ["a reset flow of the file's own under Keycloak's name", (r) => addFlow(r, RESET_CREDENTIALS_FLOW), /^authentication flow "reset credentials": must not be defined in the file/],
   ];
 
   it.each(weakened)("the check refuses %s", (_name, change, expected) => expectProblem(change, expected));
@@ -352,6 +355,90 @@ describe("password reset", () => {
       r["resetCredentialsFlow"] = "browser";
     });
     expect(closed).toEqual([]);
+  });
+});
+
+describe("Google login", () => {
+  const google = (r: Json): Json => r["identityProviders"].find((provider: Json) => provider["alias"] === "google");
+  const config = (r: Json): Json => google(r)["config"];
+  const github = (): Json => ({ alias: "github", providerId: "github", enabled: true, config: { clientId: "${GOOGLE_CLIENT_ID}", clientSecret: "${GOOGLE_CLIENT_SECRET}" } });
+
+  it("is on the login page next to the password form, with its client from the environment and Google's verified address trusted", () => {
+    const r: Json = realm();
+    expect(r["identityProviders"]).toHaveLength(1);
+    expect(google(r)).toMatchObject({
+      providerId: "google",
+      enabled: true,
+      trustEmail: true,
+      hideOnLogin: false,
+      linkOnly: false,
+      authenticateByDefault: false,
+      storeToken: false,
+      addReadTokenRoleOnCreate: false,
+    });
+    for (const [key, setting] of Object.entries(GOOGLE_SETTINGS)) {
+      expect(config(r)[key], key).toBe(`\${${setting}}`);
+      expect(REALM_PLACEHOLDERS, setting).toContain(setting);
+    }
+    expect(config(r)["defaultScope"].split(" ").sort()).toEqual([...GOOGLE_SCOPES].sort());
+    expect(Object.keys(config(r)).sort()).toEqual(["clientId", "clientSecret", "defaultScope", "syncMode"]);
+    expect(config(r)["syncMode"]).toBe("IMPORT");
+  });
+
+  const weakened: Weakening[] = [
+    ["a realm without the provider", (r) => delete r["identityProviders"], /^identity provider google: exactly one is required \(has: 0\)$/],
+    ["Google listed twice", (r) => r["identityProviders"].push({ ...google(r) }), /^identity provider google: exactly one is required \(has: 2\)$/],
+    ["a second provider", (r) => r["identityProviders"].push(github()), /^identity provider github: not allowed \(the only one is "google"/],
+    ["a provider entry that is no object", (r) => r["identityProviders"].push("google"), /^identity provider that is not an object: not allowed/],
+    ["Google through the generic OpenID Connect provider", (r) => (google(r)["providerId"] = "oidc"), /^identity provider google: providerId must be "google" .*has: oidc\)$/],
+    ["the provider disabled", (r) => (google(r)["enabled"] = false), /^identity provider google: must be enabled$/],
+    ["Google's address not trusted", (r) => (google(r)["trustEmail"] = false), /^identity provider google: trustEmail must be true/],
+    ["trustEmail left to Keycloak's default", (r) => delete google(r)["trustEmail"], /^identity provider google: trustEmail must be true/],
+    ["the button hidden on the login page", (r) => (google(r)["hideOnLogin"] = true), /^identity provider google: hideOnLogin must be off \(the login page offers Google/],
+    ["Google only for linking", (r) => (google(r)["linkOnly"] = true), /^identity provider google: linkOnly must be off/],
+    ["every login sent to Google", (r) => (google(r)["authenticateByDefault"] = true), /^identity provider google: authenticateByDefault must be off \(every login would go to Google/],
+    ["Google's tokens stored", (r) => (google(r)["storeToken"] = true), /^identity provider google: storeToken must be off \(Google's tokens are not kept\)$/],
+    ["a role to read Google's tokens", (r) => (google(r)["addReadTokenRoleOnCreate"] = true), /^identity provider google: addReadTokenRoleOnCreate must be off/],
+    ["a flow after the first login", (r) => (google(r)["postBrokerLoginFlowAlias"] = "browser"), /^identity provider google: postBrokerLoginFlowAlias must be left out \(has: browser\)$/],
+    ["a client id written into the file", (r) => (config(r)["clientId"] = "1234-abc.apps.googleusercontent.com"), /^identity provider google: config\.clientId must be the placeholder \$\{GOOGLE_CLIENT_ID\} \(a literal/],
+    ["a client secret written into the file", (r) => (config(r)["clientSecret"] = "hunter2hunter2"), /^identity provider google: config\.clientSecret must be the placeholder \$\{GOOGLE_CLIENT_SECRET\} \(a literal/],
+    ["no client secret", (r) => delete config(r)["clientSecret"], /^identity provider google: config\.clientSecret must be the placeholder \$\{GOOGLE_CLIENT_SECRET\}$/],
+    ["the client id's setting as the secret", (r) => (config(r)["clientSecret"] = "${GOOGLE_CLIENT_ID}"), /^identity provider google: config\.clientSecret must be the placeholder \$\{GOOGLE_CLIENT_SECRET\}$/],
+    ["the secret of one of our own clients", (r) => (config(r)["clientSecret"] = "${TENANTS_CLIENT_SECRET}"), /^identity provider google: config\.clientSecret must be the placeholder \$\{GOOGLE_CLIENT_SECRET\}$/],
+    ["no config at all", (r) => delete google(r)["config"], /^identity provider google: config\.clientId must be the placeholder \$\{GOOGLE_CLIENT_ID\}$/],
+    ["the address left out of the scopes", (r) => (config(r)["defaultScope"] = "openid profile"), /^identity provider google: config\.defaultScope must be "openid email profile", in any order \(has: openid profile\)$/],
+    ["offline access asked of Google", (r) => (config(r)["defaultScope"] = "openid email profile offline_access"), /config\.defaultScope must be "openid email profile"/],
+    ["no scopes", (r) => delete config(r)["defaultScope"], /config\.defaultScope must be "openid email profile", in any order \(has: none\)$/],
+    ["the profile overwritten at every login", (r) => (config(r)["syncMode"] = "FORCE"), /^identity provider google: config\.syncMode must be "IMPORT" .*has: FORCE\)$/],
+    ["an issuer that is not Google's", (r) => (config(r)["issuer"] = "https://accounts.example.com"), /^identity provider google: config\.issuer is not allowed \(only clientId, clientSecret, defaultScope, syncMode\)$/],
+    ["a refresh token from Google", (r) => (config(r)["offlineAccess"] = "true"), /^identity provider google: config\.offlineAccess is not allowed/],
+    ["Keycloak's first-login flow redefined by the file", (r) => addFlow(r, FIRST_BROKER_LOGIN_FLOW), /^authentication flow "first broker login": must not be defined in the file/],
+    [
+      "a flow that links without asking",
+      (r) => addFlow(r, "silent link", { authenticator: "idp-auto-link", authenticatorFlow: false, requirement: "REQUIRED", priority: 10 }),
+      /^authentication flow "silent link": the step idp-auto-link is not allowed/,
+    ],
+  ];
+
+  it.each(weakened)("the check refuses %s", (_name, change, expected) => expectProblem(change, expected));
+
+  it("takes the scopes in another order", () => {
+    expect(mutated((r) => (config(r)["defaultScope"] = "profile  email openid"))).toEqual([]);
+  });
+
+  it("has its client id in the chart's ConfigMap and its secret only in the Secret; compose.yaml holds stand-ins for both", () => {
+    const compose = read("compose.yaml");
+    expect(compose).toMatch(/^\s+GOOGLE_CLIENT_ID: \S+\.apps\.googleusercontent\.com # hooks:allow local development only$/m);
+    expect(compose).toMatch(/^\s+GOOGLE_CLIENT_SECRET: \S+ # hooks:allow local development only$/m);
+    const env = (JSON.parse(read("helm/values.schema.json")) as Json)["properties"]["env"];
+    const notInConfigMap: string[] = env["propertyNames"]["not"]["enum"];
+    expect(env["required"]).toContain("GOOGLE_CLIENT_ID");
+    expect(notInConfigMap).not.toContain("GOOGLE_CLIENT_ID");
+    expect(env["required"]).not.toContain("GOOGLE_CLIENT_SECRET");
+    expect(notInConfigMap).toContain("GOOGLE_CLIENT_SECRET");
+    expect(read("helm/values.yaml")).toMatch(/^ {2}GOOGLE_CLIENT_ID: ""$/m);
+    // prod: empty until the client exists, then its id
+    expect(read("helm/values-prod.yaml")).toMatch(/^ {2}GOOGLE_CLIENT_ID: (""|\S+\.apps\.googleusercontent\.com)$/m);
   });
 });
 
@@ -396,14 +483,15 @@ describe("the image", () => {
     const compose = read("compose.yaml");
     const schema = JSON.parse(read("helm/values.schema.json")) as Json;
     const notInConfigMap: string[] = schema["properties"]["env"]["propertyNames"]["not"]["enum"];
-    for (const name of REALM_PLACEHOLDERS.filter((placeholder) => /SECRET|PASSWORD/.test(placeholder))) {
+    // The relay's user name counts too: with some relays it is an access key id.
+    for (const name of REALM_PLACEHOLDERS.filter((placeholder) => /SECRET|PASSWORD|^SMTP_USER$/.test(placeholder))) {
       expect(compose, name).toMatch(new RegExp(`^\\s+${name}: \\S+ # hooks:allow local development only$`, "m"));
       expect(notInConfigMap, name).toContain(name);
       expect(read("helm/values.yaml"), name).toContain(name);
     }
   });
 
-  describe("its entrypoint checks the mail settings before Keycloak starts", () => {
+  describe("its entrypoint checks the settings before Keycloak starts", () => {
     const script = fileURLToPath(new URL("../docker-entrypoint.sh", import.meta.url));
     const start = (env: NodeJS.ProcessEnv) => spawnSync("bash", [script], { env, encoding: "utf8" });
     // Past every check the script execs Keycloak, which this machine does not have: bash answers 127.
@@ -453,6 +541,9 @@ describe("the image", () => {
       ["a name as the platform admin's address", { PLATFORM_ADMIN_EMAIL: "Platform Admin" }, /^identity: PLATFORM_ADMIN_EMAIL must be an address alone/m],
       ["a platform admin's address without a domain", { PLATFORM_ADMIN_EMAIL: "platform-admin@" }, /PLATFORM_ADMIN_EMAIL must be an address alone/],
       ["a platform admin's address with a display name", { PLATFORM_ADMIN_EMAIL: "Admin <platform-admin@chance.example>" }, /PLATFORM_ADMIN_EMAIL must be an address alone/],
+      ["no Google client id", { GOOGLE_CLIENT_ID: "" }, /^identity: missing settings: GOOGLE_CLIENT_ID$/m],
+      ["no Google client secret", { GOOGLE_CLIENT_SECRET: undefined }, /^identity: missing settings: GOOGLE_CLIENT_SECRET$/m],
+      ["neither half of the Google client", { GOOGLE_CLIENT_ID: undefined, GOOGLE_CLIENT_SECRET: "" }, /^identity: missing settings: GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET$/m],
     ])("refuses %s", (_name, change, message) => {
       const result = start({ ...relay(), ...change });
       expect(result.status).toBe(64);
