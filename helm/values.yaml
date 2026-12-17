@@ -34,6 +34,8 @@ env:
   KC_HOSTNAME: http://localhost:8081
   CHANCE_WEB_URL: http://localhost:5173
   PLATFORM_ADMIN_USERNAME: platform-admin
+  # The first platform admin's address, imported as verified. Set at deploy; empty, Keycloak refuses to start.
+  PLATFORM_ADMIN_EMAIL: ""
   KC_LOG_CONSOLE_OUTPUT: json
   KC_LOG_LEVEL: info
   # Heap as a share of the container's memory limit.

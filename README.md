@@ -34,6 +34,7 @@ get service tokens of their own without admin rights, which the other services a
 | Client `market-maker`, client `markets` | Confidential service accounts like `payments`: client credentials only, no admin role, no `kc-admin-api`, scopes `basic` and `roles`, an audience mapper for `chance`. Their tokens call trading's internal API (the bot's book and offers; funding a market) |
 | Client `tenants-markets` | Confidential service account like `payments`, used by the tenants service only for its calls to the admission endpoint of markets: audience `chance`, no Admin REST API access. The client `tenants` holds the admin roles and carries no audience mapper, so no service accepts its token |
 | Token mappers | `web`, `payments`, `market-maker`, `markets` and `tenants-markets` hold exactly one protocol mapper, the audience mapper for `chance` (access token, no client audience); `tenants` holds none; the scope `chance-organization` holds exactly the two organization mappers. A hardcoded role or claim mapper could write `platform-admin` or an organization into a token, so the realm check refuses every other mapper, and any audience mapper on a client whose service account holds admin roles |
+| First platform admin | The user `PLATFORM_ADMIN_USERNAME` with the address `PLATFORM_ADMIN_EMAIL`, imported as verified, the name `Platform Admin` and a temporary password. Its first login asks for a new password and nothing else: no address, no name, no mail, so it works before any mail relay does. The realm check refuses a missing or literal address, an unverified one, an empty name and any further required action |
 | Sign-up and e-mail verification | Anyone may register on Keycloak's page (`registrationAllowed`); a client opens the form directly with `prompt=create`. `verifyEmail` is on: the form asks for no password, Keycloak mails the new address a link and asks for the password once the link was followed, and the token's `email_verified` is `true` only from then on. The tenants service lets only a verified address create an organization. The mail server is the realm's `smtpServer`; its host, port, sender, encryption and login are `${SMTP_...}` placeholders, and the realm check refuses a literal one and any further key |
 | Security | TLS required for external requests, brute-force protection, passwords of at least 12 characters, access tokens valid for 5 minutes, refresh tokens used once |
 
@@ -59,6 +60,7 @@ the chart's ConfigMap and the secret ones from the Secret `identity-env` (organi
 | `TENANTS_MARKETS_CLIENT_SECRET` | **yes** | Secret of the client `tenants-markets` (the same value as the tenants service's `MARKETS_ADMISSION_CLIENT_SECRET`) |
 | `PLATFORM_ADMIN_USERNAME` | no | User name of the first platform admin |
 | `PLATFORM_ADMIN_PASSWORD` | **yes** | Its temporary password; the first login asks for a new one |
+| `PLATFORM_ADMIN_EMAIL` | no | Its e-mail address, the address alone (`platform-admin@example.com`). Imported as verified, so Keycloak never mails it to check it; empty in the chart until the deploy sets it |
 | `SMTP_HOST` | no | Host of the mail relay that sends the verification mails (`mailpit` locally). Empty in the chart until a relay is chosen, so Keycloak does not start |
 | `SMTP_PORT` | no | Its port: `587` with STARTTLS, `465` with TLS, `1025` for the local Mailpit |
 | `SMTP_FROM` | no | Sender of the mails: the address alone, such as `no-reply@example.com`, on a domain the relay may send for (the display name `Chance` is fixed in the realm). Empty in the chart like the host |
@@ -68,7 +70,8 @@ the chart's ConfigMap and the secret ones from the Secret `identity-env` (organi
 
 The entrypoint also refuses mail settings that Keycloak would accept at start and fail on at the first mail: a switch
 that is not exactly `true` or `false`, a port outside 1-65535, a sender that is not a bare address, a login without
-TLS or STARTTLS, and both of them at once.
+TLS or STARTTLS, and both of them at once. It checks the platform admin's address the same way, because an address
+that is imported as verified is never tested by a mail.
 
 Fixed in the image, not settings: PostgreSQL as the database, health and metrics on the management port 9000
 (`/health/started`, `/health/ready`, `/health/live`, `/metrics`), plain HTTP behind the gateway (`KC_HTTP_ENABLED`,

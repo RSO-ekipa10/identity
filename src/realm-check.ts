@@ -70,8 +70,12 @@ export const REALM_PLACEHOLDERS = [
   "TENANTS_MARKETS_CLIENT_SECRET",
   "PLATFORM_ADMIN_USERNAME",
   "PLATFORM_ADMIN_PASSWORD",
+  "PLATFORM_ADMIN_EMAIL",
   ...Object.values(SMTP_SETTINGS),
 ];
+
+/** The first platform admin as the realm file names it; both values come from the environment. */
+export const PLATFORM_ADMIN = { username: "${PLATFORM_ADMIN_USERNAME}", email: "${PLATFORM_ADMIN_EMAIL}" } as const;
 
 const PLACEHOLDER = /\$\{([A-Z][A-Z0-9_]*)\}/g;
 
@@ -301,6 +305,37 @@ function checkUsers(realm: Realm, problems: string[]): void {
   if (platformAdmins.length !== 1) problems.push("exactly one platform admin is created with the realm");
 }
 
+/**
+ * The first platform admin is imported complete, so its first login changes the password and nothing else. Without an
+ * address, a verified one or a name, Keycloak asks for them at that login and mails a verification link: the first
+ * login in production would then hang on a working mail relay.
+ */
+function checkPlatformAdmin(realm: Realm, problems: string[]): void {
+  const admin = list(realm["users"])
+    .filter(isRecord)
+    .find((user) => user["username"] === PLATFORM_ADMIN.username);
+  if (!admin) {
+    problems.push(`platform admin: no user is named ${PLATFORM_ADMIN.username}`);
+    return;
+  }
+  if (admin["email"] !== PLATFORM_ADMIN.email) {
+    problems.push(`platform admin: email must be the placeholder ${PLATFORM_ADMIN.email} (its first login would otherwise ask for an address and mail a link)`);
+  }
+  if (admin["emailVerified"] !== true) {
+    problems.push("platform admin: emailVerified must be true (with verifyEmail on, its first login would otherwise wait for a mailed link)");
+  }
+  for (const key of ["firstName", "lastName"]) {
+    const name = admin[key];
+    if (typeof name !== "string" || name.trim() === "" || isPlaceholder(name)) {
+      problems.push(`platform admin: ${key} must be a name written in the file (the user profile requires one, so the first login would ask for it)`);
+    }
+  }
+  const actions = strings(admin["requiredActions"]);
+  if (actions.join(",") !== "UPDATE_PASSWORD") {
+    problems.push(`platform admin: UPDATE_PASSWORD is its only required action (has: ${actions.join(", ") || "none"})`);
+  }
+}
+
 /** Nobody gets a retired role by default, and no realm role brings one along as a composite. */
 function checkRetiredRoles(realm: Realm, problems: string[]): void {
   const defaultRole = isRecord(realm["defaultRole"]) ? realm["defaultRole"] : {};
@@ -404,6 +439,7 @@ export function checkRealm(realm: Realm): string[] {
     }
   }
   checkUsers(realm, problems);
+  checkPlatformAdmin(realm, problems);
   checkAdminClientsCarryNoAudience(realm, problems);
   checkEmailVerification(realm, problems);
 

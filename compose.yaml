@@ -44,6 +44,8 @@ services:
       TENANTS_MARKETS_CLIENT_SECRET: tenants-markets-local-secret # hooks:allow local development only
       PLATFORM_ADMIN_USERNAME: platform-admin
       PLATFORM_ADMIN_PASSWORD: platform-admin-local # hooks:allow local development only
+      # imported as verified, so nothing is mailed to it
+      PLATFORM_ADMIN_EMAIL: platform-admin@chance.localhost # hooks:allow local development only
       # Plain SMTP to the mail catcher below, inside the compose network: no TLS, no login. The login is still set,
       # because the entrypoint wants every setting; with SMTP_AUTH "false" Keycloak never sends it.
       SMTP_HOST: mailpit

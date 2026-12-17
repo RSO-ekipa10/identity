@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { REALM_PLACEHOLDERS, SMTP_SETTINGS, TOKEN_CLIENTS, checkRealm, placeholdersIn } from "../src/realm-check.js";
+import { PLATFORM_ADMIN, REALM_PLACEHOLDERS, SMTP_SETTINGS, TOKEN_CLIENTS, checkRealm, placeholdersIn } from "../src/realm-check.js";
 import type { Realm } from "../src/realm-check.js";
 
 const read = (file: string): string => readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
@@ -309,6 +309,40 @@ describe("e-mail verification", () => {
   });
 });
 
+describe("the first platform admin", () => {
+  const admin = (r: Json): Json => r["users"].find((user: Json) => user["username"] === PLATFORM_ADMIN.username);
+
+  it("is imported complete: its address from the environment and verified, a name, and only the password left to change", () => {
+    expect(admin(realm())).toMatchObject({
+      email: "${PLATFORM_ADMIN_EMAIL}",
+      emailVerified: true,
+      firstName: "Platform",
+      lastName: "Admin",
+      requiredActions: ["UPDATE_PASSWORD"],
+    });
+    expect(REALM_PLACEHOLDERS).toContain("PLATFORM_ADMIN_EMAIL");
+  });
+
+  const incomplete: [string, (r: Json) => void, RegExp][] = [
+    ["without an address", (r) => delete admin(r)["email"], /^platform admin: email must be the placeholder \$\{PLATFORM_ADMIN_EMAIL\}/],
+    ["with an address written into the file", (r) => (admin(r)["email"] = "admin@example.com"), /^platform admin: email must be the placeholder/],
+    ["with the mail sender as its address", (r) => (admin(r)["email"] = "${SMTP_FROM}"), /^platform admin: email must be the placeholder/],
+    ["with an unverified address", (r) => (admin(r)["emailVerified"] = false), /^platform admin: emailVerified must be true/],
+    ["with emailVerified left out", (r) => delete admin(r)["emailVerified"], /^platform admin: emailVerified must be true/],
+    ["without a first name", (r) => delete admin(r)["firstName"], /^platform admin: firstName must be a name written in the file/],
+    ["with a blank last name", (r) => (admin(r)["lastName"] = " "), /^platform admin: lastName must be a name written in the file/],
+    ["with a name from the environment", (r) => (admin(r)["lastName"] = "${PLATFORM_ADMIN_USERNAME}"), /^platform admin: lastName must be a name written in the file/],
+    ["that also has to update its profile", (r) => admin(r)["requiredActions"].push("UPDATE_PROFILE"), /^platform admin: UPDATE_PASSWORD is its only required action \(has: UPDATE_PASSWORD, UPDATE_PROFILE\)$/],
+    ["that also has to verify its address", (r) => admin(r)["requiredActions"].unshift("VERIFY_EMAIL"), /^platform admin: UPDATE_PASSWORD is its only required action/],
+    ["under a fixed user name", (r) => (admin(r)["username"] = "root"), /^platform admin: no user is named \$\{PLATFORM_ADMIN_USERNAME\}$/],
+  ];
+
+  it.each(incomplete)("the check refuses one %s", (_name, change, expected) => {
+    const problems = mutated(change);
+    expect(problems.some((problem) => expected.test(problem)), problems.join("\n")).toBe(true);
+  });
+});
+
 describe("the image", () => {
   it("refuses to start without any of the realm's settings", () => {
     const entrypoint = read("docker-entrypoint.sh");
@@ -340,6 +374,7 @@ describe("the image", () => {
       SMTP_SSL: "false",
       SMTP_STARTTLS: "true",
       SMTP_AUTH: "true",
+      PLATFORM_ADMIN_EMAIL: "platform-admin@chance.example",
     });
 
     it("reads the settings it requires from one list", () => {
@@ -371,6 +406,10 @@ describe("the image", () => {
       ["a sender with a display name", { SMTP_FROM: "Chance <no-reply@chance.example>" }, /SMTP_FROM must be an address alone/],
       ["a login over a plain connection", { SMTP_STARTTLS: "false" }, /^identity: SMTP_AUTH=true needs SMTP_SSL=true or SMTP_STARTTLS=true$/m],
       ["TLS and STARTTLS at once", { SMTP_SSL: "true" }, /^identity: SMTP_SSL and SMTP_STARTTLS are both true: choose one$/m],
+      ["no address for the platform admin", { PLATFORM_ADMIN_EMAIL: "" }, /^identity: missing settings: PLATFORM_ADMIN_EMAIL$/m],
+      ["a name as the platform admin's address", { PLATFORM_ADMIN_EMAIL: "Platform Admin" }, /^identity: PLATFORM_ADMIN_EMAIL must be an address alone/m],
+      ["a platform admin's address without a domain", { PLATFORM_ADMIN_EMAIL: "platform-admin@" }, /PLATFORM_ADMIN_EMAIL must be an address alone/],
+      ["a platform admin's address with a display name", { PLATFORM_ADMIN_EMAIL: "Admin <platform-admin@chance.example>" }, /PLATFORM_ADMIN_EMAIL must be an address alone/],
     ])("refuses %s", (_name, change, message) => {
       const result = start({ ...relay(), ...change });
       expect(result.status).toBe(64);

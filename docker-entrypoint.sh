@@ -20,6 +20,7 @@ required=(
   TENANTS_MARKETS_CLIENT_SECRET
   PLATFORM_ADMIN_USERNAME
   PLATFORM_ADMIN_PASSWORD
+  PLATFORM_ADMIN_EMAIL
   SMTP_HOST
   SMTP_PORT
   SMTP_FROM
@@ -49,9 +50,14 @@ done
 if [[ ! "$SMTP_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$SMTP_PORT < 1 || 10#$SMTP_PORT > 65535 )); then
   refuse "SMTP_PORT must be a port from 1 to 65535"
 fi
+address='^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$'
 # The address alone: the display name is fixed in the realm (fromDisplayName).
-if [[ ! "$SMTP_FROM" =~ ^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$ ]]; then
+if [[ ! "$SMTP_FROM" =~ $address ]]; then
   refuse "SMTP_FROM must be an address alone, such as no-reply@example.com"
+fi
+# Imported as verified, so no mail ever tests it: a typo here shows only when the admin needs a mail.
+if [[ ! "$PLATFORM_ADMIN_EMAIL" =~ $address ]]; then
+  refuse "PLATFORM_ADMIN_EMAIL must be an address alone, such as platform-admin@example.com"
 fi
 # The relay's password never goes over a plain connection: TLS from the start (usually 465) or STARTTLS (587).
 if [[ "$SMTP_AUTH" == "true" && "$SMTP_SSL" != "true" && "$SMTP_STARTTLS" != "true" ]]; then

@@ -281,6 +281,10 @@
     },
     {
       "username": "${PLATFORM_ADMIN_USERNAME}",
+      "email": "${PLATFORM_ADMIN_EMAIL}",
+      "emailVerified": true,
+      "firstName": "Platform",
+      "lastName": "Admin",
       "enabled": true,
       "realmRoles": ["platform-admin"],
       "requiredActions": ["UPDATE_PASSWORD"],
