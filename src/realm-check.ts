@@ -80,12 +80,32 @@ const GOOGLE_SYNC_MODE = "IMPORT";
 const GOOGLE_CONFIG_KEYS = [...Object.keys(GOOGLE_SETTINGS), "defaultScope", "syncMode"];
 
 /**
- * Keycloak's built-in flow for the first login through a provider. For an address or user name that an account holds
- * already it asks that account's owner before it links the two. A flow of this name in the file would replace it.
+ * Keycloak's built-in flow for the first login through a provider. No provider of the realm runs it: its review page
+ * lets the person change the address the provider sent, and for an account that exists it accepts a mailed link, which
+ * proves the address and leaves the account the password somebody else may have chosen.
  */
 export const FIRST_BROKER_LOGIN_FLOW = "first broker login";
 /** The step that links a provider's login to an existing account without asking anybody. */
 const AUTO_LINK_STEP = "idp-auto-link";
+
+/**
+ * The realm's own first-login flow, for Google and as the realm's default for a provider added later. A new address
+ * and user name get a new account (idp-create-user-if-unique); otherwise the person confirms the link
+ * (idp-confirm-link) and signs in with the existing account's password (idp-username-password-form). Whoever does not
+ * know it uses "Forgot Password?" on that page: the reset mail goes to the account's address, and the new password
+ * replaces the old one.
+ */
+export const CHANCE_FIRST_BROKER_LOGIN_FLOW = "chance first broker login";
+/** The only steps of that flow; another one needs a rule of its own here first. */
+const FIRST_BROKER_LOGIN_STEPS = ["idp-create-user-if-unique", "idp-confirm-link", "idp-username-password-form"];
+/** Steps of Keycloak that would undo the flow, each with what it does. */
+const FORBIDDEN_BROKER_STEPS: Readonly<Record<string, string>> = {
+  "idp-review-profile": "its page lets the person change the address the provider sent, so the new account could carry somebody else's",
+  "idp-email-verification": "a mailed link proves the address and leaves the existing account the password a stranger may have chosen",
+  [AUTO_LINK_STEP]: "it links a provider's login to an existing account without asking its owner",
+  "idp-detect-existing-broker-user": "it takes the existing account without any proof",
+  "idp-confirm-override-link": "it replaces the provider login the account is linked to",
+};
 
 /**
  * Sign-up runs the realm's own flow, so the file states every step of it. With verifyEmail on, Keycloak's password
@@ -172,6 +192,33 @@ const flowNamed = (realm: Realm, alias: unknown): Record<string, unknown> | unde
 
 /** A flow's own steps, a subflow counting as one. */
 const stepsIn = (flow: Record<string, unknown> | undefined): Record<string, unknown>[] => list(flow?.["authenticationExecutions"]).filter(isRecord);
+
+/** An authenticator of a flow, with the flow that holds it and the subflow steps that lead there, outermost first. */
+type Step = { authenticator: string; requirement: unknown; priority: unknown; flow: string; via: Record<string, unknown>[] };
+
+/** The authenticators of a flow with every subflow opened. A subflow the file lacks, or one inside itself, is a problem. */
+function stepsOf(realm: Realm, alias: string, where: string, problems: string[], via: Record<string, unknown>[] = [], open: string[] = [alias]): Step[] {
+  const flow = flowNamed(realm, alias);
+  if (!flow) {
+    problems.push(`${where}: the subflow "${alias}" must be defined in the file`);
+    return [];
+  }
+  return stepsIn(flow).flatMap((step): Step[] => {
+    if (step["authenticatorFlow"] !== true) {
+      return [{ authenticator: shown(step["authenticator"]), requirement: step["requirement"], priority: step["priority"], flow: alias, via }];
+    }
+    const subflow = shown(step["flowAlias"]);
+    if (open.includes(subflow)) {
+      problems.push(`${where}: the subflow "${subflow}" contains itself`);
+      return [];
+    }
+    return stepsOf(realm, subflow, where, problems, [...via, step], [...open, subflow]);
+  });
+}
+
+/** Whether Keycloak can reach the step at all, and whether it does so for every user (no condition on the way). */
+const reachable = (step: Step): boolean => step.requirement !== "DISABLED" && step.via.every((parent) => parent["requirement"] !== "DISABLED");
+const unconditional = (step: Step): boolean => step.via.every((parent) => parent["requirement"] === "REQUIRED" || parent["requirement"] === "ALTERNATIVE");
 
 /** The realm's own texts for the English pages and mails; a key that is missing keeps Keycloak's text. */
 function englishTexts(realm: Realm): Record<string, unknown> {
@@ -597,6 +644,53 @@ function checkPasswordReset(realm: Realm, problems: string[]): void {
   }
 }
 
+/**
+ * The first login through a provider: the realm's own flow, also as the default of a provider added later, with only
+ * the steps listed above. An account that exists is linked after its own password and no other way.
+ */
+function checkFirstBrokerLoginFlow(realm: Realm, problems: string[]): void {
+  const bound = realm["firstBrokerLoginFlow"];
+  if (bound !== CHANCE_FIRST_BROKER_LOGIN_FLOW) {
+    problems.push(`firstBrokerLoginFlow must be "${CHANCE_FIRST_BROKER_LOGIN_FLOW}" (a provider that names no flow runs the realm's; has: ${shown(bound)})`);
+  }
+  const where = `first-login flow "${CHANCE_FIRST_BROKER_LOGIN_FLOW}"`;
+  const top = flowNamed(realm, CHANCE_FIRST_BROKER_LOGIN_FLOW);
+  if (top?.["topLevel"] !== true || top["providerId"] !== "basic-flow") {
+    problems.push(`${where}: must be defined in the file as a top-level flow with providerId basic-flow`);
+    return;
+  }
+  const steps = stepsOf(realm, CHANCE_FIRST_BROKER_LOGIN_FLOW, where, problems);
+  // Switched off counts too: one click in the admin console switches it on.
+  for (const step of steps) {
+    const harm = FORBIDDEN_BROKER_STEPS[step.authenticator];
+    if (harm) problems.push(`${where}: the step ${step.authenticator} is not allowed (${harm})`);
+    else if (!FIRST_BROKER_LOGIN_STEPS.includes(step.authenticator)) {
+      problems.push(`${where}: the step ${step.authenticator} is not allowed (only ${FIRST_BROKER_LOGIN_STEPS.join(", ")})`);
+    }
+  }
+  const running = (authenticator: string) => steps.filter((step) => step.authenticator === authenticator && reachable(step));
+  const [create, ...moreCreates] = running("idp-create-user-if-unique");
+  if (!create || moreCreates.length > 0 || create.requirement !== "ALTERNATIVE" || !unconditional(create)) {
+    problems.push(`${where}: idp-create-user-if-unique must run once, ALTERNATIVE (a new address gets an account, a taken one goes on to the link)`);
+  }
+  const [confirm, ...moreConfirms] = running("idp-confirm-link");
+  const [password, ...morePasswords] = running("idp-username-password-form");
+  const inOrder =
+    confirm !== undefined &&
+    password !== undefined &&
+    moreConfirms.length + morePasswords.length === 0 &&
+    confirm.requirement === "REQUIRED" &&
+    password.requirement === "REQUIRED" &&
+    confirm.flow === password.flow &&
+    typeof confirm.priority === "number" &&
+    typeof password.priority === "number" &&
+    confirm.priority < password.priority &&
+    unconditional(password);
+  if (!inOrder) {
+    problems.push(`${where}: an existing account is linked only after idp-confirm-link and then idp-username-password-form, each once and REQUIRED, in one subflow (the person confirms, then signs in with that account's password)`);
+  }
+}
+
 /** Switches of the Google provider that stay off, each with what it would do when on. */
 const GOOGLE_OFF: Readonly<Record<string, string>> = {
   hideOnLogin: "the login page offers Google next to the password form",
@@ -609,8 +703,8 @@ const GOOGLE_OFF: Readonly<Record<string, string>> = {
 /**
  * Google login: one provider, Google, on the login page next to the password form, with its client from the
  * environment. trustEmail makes an address that Google has verified count as verified here, so a Google user needs no
- * verification mail. The first login of a Google user runs Keycloak's first-login flow, which the file neither replaces
- * nor copies with a step that links silently.
+ * verification mail. The first login of a Google user runs the realm's own first-login flow; the file leaves
+ * Keycloak's flow of that purpose alone, and no flow of the file links silently.
  */
 function checkGoogleLogin(realm: Realm, problems: string[]): void {
   const providers = list(realm["identityProviders"]);
@@ -636,6 +730,10 @@ function checkGoogleLogin(realm: Realm, problems: string[]): void {
   for (const [key, why] of Object.entries(GOOGLE_OFF)) {
     if (google[key] === true) problems.push(`${where}: ${key} must be off (${why})`);
   }
+  const first = google["firstBrokerLoginFlowAlias"];
+  if (first !== CHANCE_FIRST_BROKER_LOGIN_FLOW) {
+    problems.push(`${where}: firstBrokerLoginFlowAlias must be "${CHANCE_FIRST_BROKER_LOGIN_FLOW}" (it links an account that exists only after that account's password; has: ${shown(first)})`);
+  }
   const after = google["postBrokerLoginFlowAlias"];
   if (after !== undefined && after !== "") problems.push(`${where}: postBrokerLoginFlowAlias must be left out (has: ${shown(after)})`);
 
@@ -660,7 +758,7 @@ function checkGoogleLogin(realm: Realm, problems: string[]): void {
   for (const flow of flowsIn(realm)) {
     const alias = shown(flow["alias"]);
     if (alias === FIRST_BROKER_LOGIN_FLOW) {
-      problems.push(`authentication flow "${alias}": must not be defined in the file (an import would replace Keycloak's flow, which asks the owner of an existing account before it links a provider to it)`);
+      problems.push(`authentication flow "${alias}": must not be defined in the file (it would stand in for Keycloak's flow of that name; the realm's own is "${CHANCE_FIRST_BROKER_LOGIN_FLOW}")`);
     }
     if (stepsIn(flow).some((step) => step["authenticator"] === AUTO_LINK_STEP)) {
       problems.push(`authentication flow "${alias}": the step ${AUTO_LINK_STEP} is not allowed (it links a provider's login to an existing account without asking its owner)`);
@@ -717,6 +815,7 @@ export function checkRealm(realm: Realm): string[] {
   checkLifespans(realm, problems);
   checkVerificationMail(realm, problems);
   checkPasswordReset(realm, problems);
+  checkFirstBrokerLoginFlow(realm, problems);
   checkGoogleLogin(realm, problems);
 
   const used = placeholdersIn(realm);

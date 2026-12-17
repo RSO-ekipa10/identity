@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   ALWAYS_SET_PASSWORD,
+  CHANCE_FIRST_BROKER_LOGIN_FLOW,
   FIRST_BROKER_LOGIN_FLOW,
   GOOGLE_SCOPES,
   GOOGLE_SETTINGS,
@@ -390,6 +391,7 @@ describe("sign-up sets the password only after the mail link", () => {
     ["the form as a plain flow", (r) => (flowOf(r, FORM)["providerId"] = "basic-flow"), /the sign-up form chance registration form must be a flow of the file with providerId form-flow$/],
     ["a form the file does not define", (r) => (formStep(r)["flowAlias"] = "registration form"), /the sign-up form registration form must be a flow of the file/],
     ["a form step that names no flow", (r) => delete formStep(r)["flowAlias"], /the sign-up form none must be a flow of the file/],
+    // T3 of the README's "Account takeover protections".
     ["the password on the form", passwordOnTheForm("true"), /^registration flow "chance registration": the step registration-password-action must not set always_set_password_on_register_form/],
     ["the password on the form, the option as a boolean", passwordOnTheForm(true), /must not set always_set_password_on_register_form/],
     ["the password on the form, the option in capitals", passwordOnTheForm("TRUE"), /must not set always_set_password_on_register_form/],
@@ -488,6 +490,7 @@ describe("Google login", () => {
     expect(config(r)["defaultScope"].split(" ").sort()).toEqual([...GOOGLE_SCOPES].sort());
     expect(Object.keys(config(r)).sort()).toEqual(["clientId", "clientSecret", "defaultScope", "syncMode"]);
     expect(config(r)["syncMode"]).toBe("IMPORT");
+    expect(google(r)["firstBrokerLoginFlowAlias"]).toBe(CHANCE_FIRST_BROKER_LOGIN_FLOW);
   });
 
   const weakened: Weakening[] = [
@@ -504,6 +507,15 @@ describe("Google login", () => {
     ["every login sent to Google", (r) => (google(r)["authenticateByDefault"] = true), /^identity provider google: authenticateByDefault must be off \(every login would go to Google/],
     ["Google's tokens stored", (r) => (google(r)["storeToken"] = true), /^identity provider google: storeToken must be off \(Google's tokens are not kept\)$/],
     ["a role to read Google's tokens", (r) => (google(r)["addReadTokenRoleOnCreate"] = true), /^identity provider google: addReadTokenRoleOnCreate must be off/],
+    ["no first-login flow named on the provider", (r) => delete google(r)["firstBrokerLoginFlowAlias"], /^identity provider google: firstBrokerLoginFlowAlias must be "chance first broker login" \(.*; has: none\)$/],
+    [
+      "Keycloak's own first-login flow, with its review page and mailed link",
+      (r) => (google(r)["firstBrokerLoginFlowAlias"] = FIRST_BROKER_LOGIN_FLOW),
+      /^identity provider google: firstBrokerLoginFlowAlias must be "chance first broker login" \(.*; has: first broker login\)$/,
+    ],
+    ["another flow of the file as the first-login flow", (r) => (google(r)["firstBrokerLoginFlowAlias"] = REGISTRATION_FLOW), /firstBrokerLoginFlowAlias must be "chance first broker login" \(.*; has: chance registration\)$/],
+    ["Keycloak's first-login flow as the realm's default", (r) => (r["firstBrokerLoginFlow"] = FIRST_BROKER_LOGIN_FLOW), /^firstBrokerLoginFlow must be "chance first broker login" \(.*; has: first broker login\)$/],
+    ["no default first-login flow for the realm", (r) => delete r["firstBrokerLoginFlow"], /^firstBrokerLoginFlow must be "chance first broker login" \(.*; has: none\)$/],
     ["a flow after the first login", (r) => (google(r)["postBrokerLoginFlowAlias"] = "browser"), /^identity provider google: postBrokerLoginFlowAlias must be left out \(has: browser\)$/],
     ["a client id written into the file", (r) => (config(r)["clientId"] = "1234-abc.apps.googleusercontent.com"), /^identity provider google: config\.clientId must be the placeholder \$\{GOOGLE_CLIENT_ID\} \(a literal/],
     ["a client secret written into the file", (r) => (config(r)["clientSecret"] = "hunter2hunter2"), /^identity provider google: config\.clientSecret must be the placeholder \$\{GOOGLE_CLIENT_SECRET\} \(a literal/],
@@ -547,9 +559,33 @@ describe("Google login", () => {
   });
 });
 
+// T1 to T8 are the rows of "Account takeover protections" in the README.
 describe("account takeover protections", () => {
   const action = (r: Json, alias: string): Json => r["requiredActions"].find((candidate: Json) => candidate["alias"] === alias);
   const texts = (r: Json): Json => r["localizationTexts"]["en"];
+  const CREATE_OR_LINK = "chance first broker login create or link";
+  const LINK = "chance first broker login link existing";
+  const PASSWORD = "idp-username-password-form";
+  const step = (authenticator: string, requirement: string, priority: number): Json => ({ authenticator, authenticatorFlow: false, requirement, priority });
+  const subflowStep = (r: Json, alias: string): Json => stepsOf(r, alias).find((candidate) => candidate["authenticatorFlow"] === true) as Json;
+  const shape = (r: Json, alias: string): unknown[] => stepsOf(r, alias).map((candidate) => [candidate["authenticator"] ?? candidate["flowAlias"], candidate["requirement"]]);
+
+  it("runs the realm's own first-login flow: a new account, or an existing one only after its password", () => {
+    const r: Json = realm();
+    expect(r["firstBrokerLoginFlow"]).toBe(CHANCE_FIRST_BROKER_LOGIN_FLOW);
+    for (const provider of r["identityProviders"]) expect(provider["firstBrokerLoginFlowAlias"], provider["alias"]).toBe(CHANCE_FIRST_BROKER_LOGIN_FLOW);
+    expect(flowOf(r, CHANCE_FIRST_BROKER_LOGIN_FLOW)).toMatchObject({ topLevel: true, providerId: "basic-flow" });
+    expect(shape(r, CHANCE_FIRST_BROKER_LOGIN_FLOW)).toEqual([[CREATE_OR_LINK, "REQUIRED"]]);
+    expect(shape(r, CREATE_OR_LINK)).toEqual([
+      ["idp-create-user-if-unique", "ALTERNATIVE"],
+      [LINK, "ALTERNATIVE"],
+    ]);
+    expect(shape(r, LINK)).toEqual([
+      ["idp-confirm-link", "REQUIRED"],
+      [PASSWORD, "REQUIRED"],
+    ]);
+    expect(JSON.stringify(r)).not.toMatch(/idp-review-profile|idp-email-verification|idp-auto-link/);
+  });
 
   it("lists every required action it relies on, UPDATE_EMAIL switched on, and proves the address before the password is chosen", () => {
     const r: Json = realm();
@@ -577,35 +613,78 @@ describe("account takeover protections", () => {
   });
 
   const weakened: Weakening[] = [
+    // T1 and T7: a provider login reaches an account that exists only through that account's password.
     [
-      "UPDATE_EMAIL switched off",
+      "T1: a mailed link as the proof",
+      (r) => stepsOf(r, LINK).splice(1, 0, step("idp-email-verification", "ALTERNATIVE", 15)),
+      /^first-login flow "chance first broker login": the step idp-email-verification is not allowed \(a mailed link proves the address and leaves the existing account the password/,
+    ],
+    ["T1: a link without asking", (r) => stepsOf(r, CREATE_OR_LINK).push(step("idp-auto-link", "ALTERNATIVE", 30)), /^first-login flow "chance first broker login": the step idp-auto-link is not allowed \(it links/],
+    ["T1: the existing account taken on sight", (r) => (stepOf(r, LINK, PASSWORD)["authenticator"] = "idp-detect-existing-broker-user"), /the step idp-detect-existing-broker-user is not allowed \(it takes the existing account without any proof\)/],
+    ["T1: another provider's link replaced", (r) => stepsOf(r, LINK).push(step("idp-confirm-override-link", "REQUIRED", 30)), /the step idp-confirm-override-link is not allowed/],
+    ["T1: a link without the account's password", (r) => (flowOf(r, LINK)["authenticationExecutions"] = stepsOf(r, LINK).filter((candidate) => candidate["authenticator"] !== PASSWORD)), /linked only after idp-confirm-link and then idp-username-password-form/],
+    ["T1: the password as one way of several", (r) => (stepOf(r, LINK, PASSWORD)["requirement"] = "ALTERNATIVE"), /linked only after idp-confirm-link and then idp-username-password-form, each once and REQUIRED/],
+    ["T1: the password step switched off", (r) => (stepOf(r, LINK, PASSWORD)["requirement"] = "DISABLED"), /linked only after idp-confirm-link and then idp-username-password-form/],
+    ["the password asked before the confirmation", (r) => (stepOf(r, LINK, PASSWORD)["priority"] = 5), /linked only after idp-confirm-link and then idp-username-password-form/],
+    [
+      "the password in a subflow of its own",
+      (r) => {
+        const [password] = stepsOf(r, LINK).splice(1, 1, { authenticatorFlow: true, flowAlias: "password apart", requirement: "REQUIRED", priority: 20 });
+        r["authenticationFlows"].push({ alias: "password apart", providerId: "basic-flow", topLevel: false, builtIn: false, authenticationExecutions: [password] });
+      },
+      /each once and REQUIRED, in one subflow/,
+    ],
+    ["no confirmation before the link", (r) => (stepOf(r, LINK, "idp-confirm-link")["requirement"] = "DISABLED"), /linked only after idp-confirm-link/],
+    ["the confirmation asked twice", (r) => stepsOf(r, LINK).push(step("idp-confirm-link", "REQUIRED", 30)), /linked only after idp-confirm-link/],
+    ["the link behind a condition", (r) => (subflowStep(r, CREATE_OR_LINK)["requirement"] = "CONDITIONAL"), /linked only after idp-confirm-link/],
+    ["the whole link switched off", (r) => (subflowStep(r, CREATE_OR_LINK)["requirement"] = "DISABLED"), /linked only after idp-confirm-link/],
+    ["no new accounts through a provider", (r) => (stepOf(r, CREATE_OR_LINK, "idp-create-user-if-unique")["requirement"] = "REQUIRED"), /idp-create-user-if-unique must run once, ALTERNATIVE/],
+    ["the step that creates accounts switched off", (r) => (stepOf(r, CREATE_OR_LINK, "idp-create-user-if-unique")["requirement"] = "DISABLED"), /idp-create-user-if-unique must run once, ALTERNATIVE/],
+    ["a step without a rule of its own", (r) => stepsOf(r, LINK).push(step("auth-cookie", "ALTERNATIVE", 40)), /the step auth-cookie is not allowed \(only idp-create-user-if-unique, idp-confirm-link, idp-username-password-form/],
+    ["a subflow the file does not define", (r) => (subflowStep(r, CREATE_OR_LINK)["flowAlias"] = "Handle Existing Account"), /^first-login flow "chance first broker login": the subflow "Handle Existing Account" must be defined in the file$/],
+    ["a subflow inside itself", (r) => stepsOf(r, LINK).push({ authenticatorFlow: true, flowAlias: CREATE_OR_LINK, requirement: "ALTERNATIVE", priority: 30 }), /the subflow "chance first broker login create or link" contains itself$/],
+    ["a file without the first-login flow", (r) => withoutFlow(r, CHANCE_FIRST_BROKER_LOGIN_FLOW), /^first-login flow "chance first broker login": must be defined in the file as a top-level flow with providerId basic-flow$/],
+    ["the first-login flow as a subflow", (r) => (flowOf(r, CHANCE_FIRST_BROKER_LOGIN_FLOW)["topLevel"] = false), /^first-login flow "chance first broker login": must be defined in the file as a top-level flow/],
+    // T4: the address a provider sent is never edited on the way into an account.
+    [
+      "T4: a profile review before the account is created",
+      (r) => stepsOf(r, CHANCE_FIRST_BROKER_LOGIN_FLOW).unshift(step("idp-review-profile", "REQUIRED", 5)),
+      /the step idp-review-profile is not allowed \(its page lets the person change the address the provider sent/,
+    ],
+    ["T4: a profile review that is only switched off", (r) => stepsOf(r, CREATE_OR_LINK).unshift(step("idp-review-profile", "DISABLED", 5)), /the step idp-review-profile is not allowed/],
+    // T5: an address changes only through a mail to it, never in place on a form.
+    [
+      "T5: UPDATE_EMAIL switched off",
       (r) => (action(r, "UPDATE_EMAIL")["enabled"] = false),
       /^required action UPDATE_EMAIL: must be listed once, enabled, with the providerId UPDATE_EMAIL \(Keycloak adds it switched off, and only while it is on .* read-only\)$/,
     ],
-    ["UPDATE_EMAIL left out of the list", (r) => (r["requiredActions"] = r["requiredActions"].filter((a: Json) => a["alias"] !== "UPDATE_EMAIL")), /^required action UPDATE_EMAIL: must be listed once/],
-    ["no list of required actions, which is Keycloak's defaults with UPDATE_EMAIL off", (r) => delete r["requiredActions"], /^requiredActions must be listed/],
-    ["an empty list of required actions", (r) => (r["requiredActions"] = []), /^requiredActions must be listed/],
-    ["an UPDATE_EMAIL that changes the address without a mail", (r) => (action(r, "UPDATE_EMAIL")["config"] = { verifyEmail: "false" }), /^required action UPDATE_EMAIL: config\.verifyEmail must not be "false"/],
+    ["T5: UPDATE_EMAIL left out of the list", (r) => (r["requiredActions"] = r["requiredActions"].filter((a: Json) => a["alias"] !== "UPDATE_EMAIL")), /^required action UPDATE_EMAIL: must be listed once/],
+    ["T5: no list of required actions, which is Keycloak's defaults with UPDATE_EMAIL off", (r) => delete r["requiredActions"], /^requiredActions must be listed/],
+    ["T5: an empty list of required actions", (r) => (r["requiredActions"] = []), /^requiredActions must be listed/],
+    ["T5: an UPDATE_EMAIL that changes the address without a mail", (r) => (action(r, "UPDATE_EMAIL")["config"] = { verifyEmail: "false" }), /^required action UPDATE_EMAIL: config\.verifyEmail must not be "false"/],
     ["VERIFY_EMAIL switched off", (r) => (action(r, "VERIFY_EMAIL")["enabled"] = false), /^required action VERIFY_EMAIL: must be listed once, enabled/],
     ["UPDATE_PASSWORD run by another provider", (r) => (action(r, "UPDATE_PASSWORD")["providerId"] = "delete_account"), /^required action UPDATE_PASSWORD: must be listed once, enabled, with the providerId UPDATE_PASSWORD/],
     ["UPDATE_PROFILE listed twice", (r) => r["requiredActions"].push({ ...action(r, "UPDATE_PROFILE") }), /^required action UPDATE_PROFILE: must be listed once/],
     ["VERIFY_PROFILE switched off", (r) => (action(r, "VERIFY_PROFILE")["enabled"] = false), /^required action VERIFY_PROFILE: must be listed once, enabled/],
+    // T2 and T3: the session that signed up never chooses the password; the mailed link comes first.
     [
-      "the password chosen before the address is proven",
+      "T2, T3: the password chosen before the address is proven",
       (r) => (action(r, "UPDATE_PASSWORD")["priority"] = 45),
       /^required action VERIFY_EMAIL must run before UPDATE_PASSWORD, by a lower priority \(has: 50 and 45\)/,
     ],
-    ["the two actions at one priority", (r) => (action(r, "UPDATE_PASSWORD")["priority"] = 50), /^required action VERIFY_EMAIL must run before UPDATE_PASSWORD.*\(has: 50 and 50\)/],
+    ["T2, T3: the two actions at one priority", (r) => (action(r, "UPDATE_PASSWORD")["priority"] = 50), /^required action VERIFY_EMAIL must run before UPDATE_PASSWORD.*\(has: 50 and 50\)/],
     ["an action without a priority", (r) => delete action(r, "VERIFY_EMAIL")["priority"], /^required action VERIFY_EMAIL must run before UPDATE_PASSWORD.*\(has: none and 57\)/],
+    // A page left open or a mail read late is worth little.
     ["login pages that stay open for Keycloak's 30 minutes", (r) => (r["accessCodeLifespanLogin"] = 1800), /^accessCodeLifespanLogin must be a number of seconds from 1 to 900 \(has: 1800\)$/],
     ["no limit for the pages of required actions", (r) => delete r["accessCodeLifespanUserAction"], /^accessCodeLifespanUserAction must be a number of seconds from 1 to 300 \(has: none\)$/],
     ["mailed links that work for an hour", (r) => (r["actionTokenGeneratedByUserLifespan"] = 3600), /^actionTokenGeneratedByUserLifespan must be a number of seconds from 1 to 300 \(has: 3600\)$/],
     ["a lifetime written as a string", (r) => (r["actionTokenGeneratedByUserLifespan"] = "300"), /^actionTokenGeneratedByUserLifespan must be a number of seconds/],
     ["a lifetime of zero", (r) => (r["accessCodeLifespanLogin"] = 0), /^accessCodeLifespanLogin must be a number of seconds from 1 to 900 \(has: 0\)$/],
     ["a lifetime of half a second", (r) => (r["accessCodeLifespanUserAction"] = 0.5), /^accessCodeLifespanUserAction must be a number of seconds/],
-    ["Keycloak's own verification mail", (r) => delete r["localizationTexts"], /^localizationTexts\.en\.emailVerificationBody must hold the link \{0\} and the sentence "If you did not create this account/],
-    ["texts for another language only", (r) => (r["localizationTexts"] = { sl: texts(r) }), /^localizationTexts\.en\.emailVerificationBodyHtml must hold the link/],
-    ["the warning in the plain part only", (r) => (texts(r)["emailVerificationBodyHtml"] = '<p><a href="{0}">Verify</a></p>'), /^localizationTexts\.en\.emailVerificationBodyHtml must hold the link \{0\} and the sentence/],
+    // T3: the mail tells a person who never signed up to leave the link alone.
+    ["T3: Keycloak's own verification mail", (r) => delete r["localizationTexts"], /^localizationTexts\.en\.emailVerificationBody must hold the link \{0\} and the sentence "If you did not create this account/],
+    ["T3: texts for another language only", (r) => (r["localizationTexts"] = { sl: texts(r) }), /^localizationTexts\.en\.emailVerificationBodyHtml must hold the link/],
+    ["T3: the warning in the plain part only", (r) => (texts(r)["emailVerificationBodyHtml"] = '<p><a href="{0}">Verify</a></p>'), /^localizationTexts\.en\.emailVerificationBodyHtml must hold the link \{0\} and the sentence/],
     [
       "a verification mail without its link",
       (r) => (texts(r)["emailVerificationBody"] = texts(r)["emailVerificationBody"].replace("{0}", "")),

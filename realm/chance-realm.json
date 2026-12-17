@@ -6,6 +6,7 @@
   "sslRequired": "external",
   "registrationAllowed": true,
   "registrationFlow": "chance registration",
+  "firstBrokerLoginFlow": "chance first broker login",
   "registrationEmailAsUsername": false,
   "loginWithEmailAllowed": true,
   "duplicateEmailsAllowed": false,
@@ -84,6 +85,38 @@
         { "authenticator": "registration-password-action", "authenticatorFlow": false, "requirement": "REQUIRED", "priority": 50 },
         { "authenticator": "registration-recaptcha-action", "authenticatorFlow": false, "requirement": "DISABLED", "priority": 60 },
         { "authenticator": "registration-terms-and-conditions", "authenticatorFlow": false, "requirement": "DISABLED", "priority": 70 }
+      ]
+    },
+    {
+      "alias": "chance first broker login",
+      "description": "First login through a provider: a new account, or an existing one only after its own password. No profile review, no mailed link, no link without asking",
+      "providerId": "basic-flow",
+      "topLevel": true,
+      "builtIn": false,
+      "authenticationExecutions": [
+        { "authenticatorFlow": true, "flowAlias": "chance first broker login create or link", "requirement": "REQUIRED", "priority": 10 }
+      ]
+    },
+    {
+      "alias": "chance first broker login create or link",
+      "description": "A new account when neither the address nor the user name is taken, otherwise the link to the account that holds it",
+      "providerId": "basic-flow",
+      "topLevel": false,
+      "builtIn": false,
+      "authenticationExecutions": [
+        { "authenticator": "idp-create-user-if-unique", "authenticatorFlow": false, "requirement": "ALTERNATIVE", "priority": 10 },
+        { "authenticatorFlow": true, "flowAlias": "chance first broker login link existing", "requirement": "ALTERNATIVE", "priority": 20 }
+      ]
+    },
+    {
+      "alias": "chance first broker login link existing",
+      "description": "Account already exists: the person confirms the link, then signs in with that account's password. Forgot Password? on that page mails the account's address a reset link",
+      "providerId": "basic-flow",
+      "topLevel": false,
+      "builtIn": false,
+      "authenticationExecutions": [
+        { "authenticator": "idp-confirm-link", "authenticatorFlow": false, "requirement": "REQUIRED", "priority": 10 },
+        { "authenticator": "idp-username-password-form", "authenticatorFlow": false, "requirement": "REQUIRED", "priority": 20 }
       ]
     }
   ],
@@ -334,6 +367,7 @@
       "authenticateByDefault": false,
       "linkOnly": false,
       "hideOnLogin": false,
+      "firstBrokerLoginFlowAlias": "chance first broker login",
       "config": {
         "clientId": "${GOOGLE_CLIENT_ID}",
         "clientSecret": "${GOOGLE_CLIENT_SECRET}",

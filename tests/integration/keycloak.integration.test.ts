@@ -103,28 +103,40 @@ async function mailsTo(address: string): Promise<Json[]> {
 type Page = { status: number; location: string | null; html: string };
 type Browser = (url: string, form?: Record<string, string>) => Promise<Page>;
 
-/** One person's browser: it keeps Keycloak's cookies and stops at every redirect, so a test sees where each one leads. */
+/**
+ * One person's browser: it keeps Keycloak's cookies and stops at every redirect, so a test sees where each one leads.
+ * Cookies go by their path, because two realms of one server set cookies of the same name.
+ */
 function browser(): Browser {
-  const jar = new Map<string, string>();
+  const jar = new Map<string, { path: string; pair: string }>();
   return async (url, form) => {
+    const { pathname } = new URL(url);
+    const cookies = [...jar.values()].filter(({ path }) => pathname.startsWith(path)).map(({ pair }) => pair);
     const response = await fetch(url, {
       method: form ? "POST" : "GET",
       redirect: "manual",
-      headers: {
-        cookie: [...jar].map(([name, value]) => `${name}=${value}`).join("; "),
-        ...(form ? { "content-type": "application/x-www-form-urlencoded" } : {}),
-      },
+      headers: { cookie: cookies.join("; "), ...(form ? { "content-type": "application/x-www-form-urlencoded" } : {}) },
       ...(form ? { body: new URLSearchParams(form) } : {}),
     });
     for (const cookie of response.headers.getSetCookie()) {
-      const [pair = ""] = cookie.split(";");
-      const [name = "", ...value] = pair.split("=");
+      const [pair = "", ...attributes] = cookie.split(";").map((part) => part.trim());
+      const name = pair.slice(0, pair.indexOf("="));
+      const path = attributes.find((attribute) => /^path=/i.test(attribute))?.slice(5) ?? "/";
       // Keycloak takes a cookie back by setting it empty.
-      if (value.join("=") === "") jar.delete(name);
-      else jar.set(name, value.join("="));
+      if (pair.endsWith("=")) jar.delete(`${name} ${path}`);
+      else jar.set(`${name} ${path}`, { path, pair });
     }
     return { status: response.status, location: response.headers.get("location"), html: await response.text() };
   };
+}
+
+/** Goes on through the redirects that stay on this Keycloak and returns the first page, or the redirect that leaves it. */
+async function follow(open: Browser, from: Page): Promise<Page> {
+  let page = from;
+  for (let hops = 0; hops < 10 && page.status >= 300 && page.status < 400 && (page.location ?? "").startsWith(BASE); hops += 1) {
+    page = await open(page.location ?? "");
+  }
+  return page;
 }
 
 /** Where the form of a Keycloak page posts to. */
@@ -361,6 +373,132 @@ describe("sign-up", () => {
     expect(late.status).toBe(400);
     expect(late.location).toBeNull();
     expect(late.html).not.toMatch(/id="password-new"/);
+  });
+});
+
+describe("a first login through an identity provider", () => {
+  // Google cannot be driven from a test. A second realm of this Keycloak stands in for it, as an OpenID Connect
+  // provider added to the realm afterwards: it names no first-login flow and so runs the realm's own.
+  const id = randomUUID().slice(0, 8);
+  const upstream = `upstream-${id}`;
+  const alias = `stand-in-${id}`;
+  const clientId = `it-provider-${id}`;
+  const REDIRECT_URI = "http://localhost:5173/auth/callback";
+  const AT_PROVIDER = { clientSecret: "stand-in-local-secret", password: "Provider-login-1234" }; // hooks:allow local test values
+
+  /** A person as the provider knows them, with an address it has verified. */
+  const providerUser = async (username: string, email: string): Promise<void> => {
+    const created = await api(await masterToken(), "POST", `${BASE}/admin/realms/${upstream}/users`, {
+      username,
+      email,
+      emailVerified: true,
+      firstName: "Vera",
+      lastName: "Novak",
+      enabled: true,
+      credentials: [{ type: "password", value: AT_PROVIDER.password, temporary: false }],
+    });
+    expect(created.status).toBe(201);
+  };
+
+  /** Asks Keycloak for a login through the provider, signs in there and comes back as far as Keycloak goes by itself. */
+  const loginAtProvider = async (open: Browser, username: string): Promise<Page> => {
+    const query = new URLSearchParams({ client_id: clientId, response_type: "code", redirect_uri: REDIRECT_URI, scope: "openid", kc_idp_hint: alias });
+    const providerPage = await follow(open, await open(`${BASE}/realms/chance/protocol/openid-connect/auth?${query.toString()}`));
+    return follow(open, await open(formAction(providerPage.html), { username, password: AT_PROVIDER.password }));
+  };
+
+  const linksOf = async (userId: string): Promise<unknown[]> =>
+    ((await api(await masterToken(), "GET", `/users/${userId}/federated-identity`)).json as Json[]).map((link) => link["identityProvider"]);
+
+  beforeAll(async () => {
+    const admin = await masterToken();
+    expect((await api(admin, "POST", `${BASE}/admin/realms`, { realm: upstream, enabled: true })).status).toBe(201);
+    const broker = { clientId: "chance", publicClient: false, secret: AT_PROVIDER.clientSecret, standardFlowEnabled: true, redirectUris: [`${BASE}/realms/chance/broker/${alias}/endpoint`] };
+    expect((await api(admin, "POST", `${BASE}/admin/realms/${upstream}/clients`, broker)).status).toBe(201);
+    // The browser reaches the provider at the published port, Keycloak reaches it inside its own container.
+    const inside = `http://localhost:8080/realms/${upstream}/protocol/openid-connect`;
+    const provider = await api(admin, "POST", "/identity-provider/instances", {
+      alias,
+      providerId: "oidc",
+      enabled: true,
+      trustEmail: true,
+      config: {
+        clientId: broker.clientId,
+        clientSecret: AT_PROVIDER.clientSecret,
+        authorizationUrl: `${BASE}/realms/${upstream}/protocol/openid-connect/auth`,
+        tokenUrl: `${inside}/token`,
+        userInfoUrl: `${inside}/userinfo`,
+        jwksUrl: `${inside}/certs`,
+        issuer: `${BASE}/realms/${upstream}`,
+        validateSignature: "true",
+        useJwksUrl: "true",
+        defaultScope: "openid email profile",
+        syncMode: "IMPORT",
+      },
+    });
+    expect(provider.status).toBe(201);
+    expect((await api(admin, "POST", "/clients", { clientId, publicClient: true, standardFlowEnabled: true, redirectUris: [REDIRECT_URI] })).status).toBe(201);
+  });
+
+  it("runs the realm's own flow, for Google and for a provider that names none", async () => {
+    const admin = await masterToken();
+    expect(((await api(admin, "GET", "")).json as Json)["firstBrokerLoginFlow"]).toBe("chance first broker login");
+    expect(((await api(admin, "GET", "/identity-provider/instances/google")).json as Json)["firstBrokerLoginFlowAlias"]).toBe("chance first broker login");
+    expect(((await api(admin, "GET", `/identity-provider/instances/${alias}`)).json as Json)["firstBrokerLoginFlowAlias"]).toBeUndefined();
+    const steps = (await api(admin, "GET", `/authentication/flows/${encodeURIComponent("chance first broker login")}/executions`)).json as Json[];
+    expect(steps.map((step) => [step["level"], step["providerId"] ?? step["displayName"], step["requirement"]])).toEqual([
+      [0, "chance first broker login create or link", "REQUIRED"],
+      [1, "idp-create-user-if-unique", "ALTERNATIVE"],
+      [1, "chance first broker login link existing", "ALTERNATIVE"],
+      [2, "idp-confirm-link", "REQUIRED"],
+      [2, "idp-username-password-form", "REQUIRED"],
+    ]);
+  });
+
+  it("creates an account for an address nobody holds, verified on the provider's word", async () => {
+    const address = `vera-${randomUUID().slice(0, 8)}@example.com`;
+    await providerUser(address.split("@")[0] ?? "", address);
+
+    const back = await loginAtProvider(browser(), address.split("@")[0] ?? "");
+    expect(back.status).toBe(302);
+    expect(back.location).toMatch(/^http:\/\/localhost:5173\/auth\/callback\?.*code=/);
+
+    const [user] = (await api(await masterToken(), "GET", `/users?email=${encodeURIComponent(address)}&exact=true`)).json as Json[];
+    expect(user).toMatchObject({ email: address, emailVerified: true, firstName: "Vera", lastName: "Novak" });
+    expect(user?.["requiredActions"]).toEqual([]);
+    expect(await linksOf(user?.["id"] as string)).toEqual([alias]);
+  });
+
+  it("links an account that exists only after that account's password, and never offers to edit the profile", async () => {
+    const name = `lena-${randomUUID().slice(0, 8)}`;
+    const userId = await createUser(await masterToken(), name);
+    // The provider vouches for the same address under a name of its own.
+    await providerUser(`provider-${name}`, `${name}@example.com`);
+
+    const open = browser();
+    const exists = await loginAtProvider(open, `provider-${name}`);
+    expect(exists.status).toBe(200);
+    expect(exists.html).toContain("Account already exists");
+    // Keycloak's own flow has a second button here, which opens the profile with the address editable.
+    expect([...exists.html.matchAll(/name="submitAction"[^>]*value="([^"]+)"/g)].map(([, value]) => value)).toEqual(["linkAccount"]);
+    expect(await linksOf(userId)).toEqual([]);
+
+    const passwordPage = await follow(open, await open(formAction(exists.html), { submitAction: "linkAccount" }));
+    expect(passwordPage.html).toMatch(/name="password"/);
+    expect(passwordPage.html).toContain("/login-actions/reset-credentials");
+    const wrong = await open(formAction(passwordPage.html), { username: name, password: "Not-the-password-1" });
+    expect(wrong.status).toBe(200);
+    expect(wrong.html).toContain("Invalid username or password.");
+    expect(await linksOf(userId)).toEqual([]);
+
+    const back = await follow(open, await open(formAction(wrong.html), { username: name, password: "Integration-test-1" }));
+    expect(back.status).toBe(302);
+    expect(await linksOf(userId)).toEqual([alias]);
+    // One account still, and the provider's login now opens it.
+    expect((await api(await masterToken(), "GET", `/users?email=${encodeURIComponent(`${name}@example.com`)}&exact=true`)).json).toHaveLength(1);
+    const code = new URL(back.location ?? REDIRECT_URI).searchParams.get("code") ?? "";
+    const token = await tokenFor("chance", { grant_type: "authorization_code", client_id: clientId, code, redirect_uri: REDIRECT_URI });
+    expect(claims(token)["sub"]).toBe(userId);
   });
 });
 
