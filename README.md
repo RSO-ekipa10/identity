@@ -34,7 +34,10 @@ get service tokens of their own without admin rights, which the other services a
 | Client `market-maker`, client `markets` | Confidential service accounts like `payments`: client credentials only, no admin role, no `kc-admin-api`, scopes `basic` and `roles`, an audience mapper for `chance`. Their tokens call trading's internal API (the bot's book and offers; funding a market) |
 | Client `tenants-markets` | Confidential service account like `payments`, used by the tenants service only for its calls to the admission endpoint of markets: audience `chance`, no Admin REST API access. The client `tenants` holds the admin roles and carries no audience mapper, so no service accepts its token |
 | Token mappers | `web`, `payments`, `market-maker`, `markets` and `tenants-markets` hold exactly one protocol mapper, the audience mapper for `chance` (access token, no client audience); `tenants` holds none; the scope `chance-organization` holds exactly the two organization mappers. A hardcoded role or claim mapper could write `platform-admin` or an organization into a token, so the realm check refuses every other mapper, and any audience mapper on a client whose service account holds admin roles |
+| First platform admin | The user `PLATFORM_ADMIN_USERNAME` with the address `PLATFORM_ADMIN_EMAIL`, imported as verified, the name `Platform Admin` and a temporary password. Its first login asks for a new password and nothing else: no address, no name, no mail, so it works before any mail relay does. The realm check refuses a missing or literal address, an unverified one, an empty name and any further required action |
 | Sign-up and e-mail verification | Anyone may register on Keycloak's page (`registrationAllowed`); a client opens the form directly with `prompt=create`. `verifyEmail` is on: the form asks for no password, Keycloak mails the new address a link and asks for the password once the link was followed, and the token's `email_verified` is `true` only from then on. The tenants service lets only a verified address create an organization. The mail server is the realm's `smtpServer`; its host, port, sender, encryption and login are `${SMTP_...}` placeholders, and the realm check refuses a literal one and any further key |
+| Password reset | `resetPasswordAllowed` is on: *Forgot Password?* on the login page starts Keycloak's built-in flow `reset credentials`, which mails the account's address a link through the same `smtpServer`; the password chosen there replaces the old one. The realm check requires the reset while sign-up is open and refuses any other reset flow, bound to the realm or defined in the file under Keycloak's name |
+| Google login | The identity provider `google` (Keycloak's own Google provider) puts a *Google* link on the login page next to the password form. Its client is `${GOOGLE_CLIENT_ID}` with `${GOOGLE_CLIENT_SECRET}`, its scopes are `openid email profile`, and `trustEmail` is on, so an address Google has verified counts as verified here. The profile is taken from Google at the first login only (`syncMode` `IMPORT`), and Google's tokens are not kept. A Google user's first login runs Keycloak's built-in flow `first broker login`. The realm check allows no second provider, no further config key, no flow of the file under that flow's name and no `idp-auto-link` step in any flow |
 | Security | TLS required for external requests, brute-force protection, passwords of at least 12 characters, access tokens valid for 5 minutes, refresh tokens used once |
 
 The realm check accepts no client beyond the ones in this table: one nobody reviewed could hold any flow, scope or
@@ -59,20 +62,64 @@ the chart's ConfigMap and the secret ones from the Secret `identity-env` (organi
 | `TENANTS_MARKETS_CLIENT_SECRET` | **yes** | Secret of the client `tenants-markets` (the same value as the tenants service's `MARKETS_ADMISSION_CLIENT_SECRET`) |
 | `PLATFORM_ADMIN_USERNAME` | no | User name of the first platform admin |
 | `PLATFORM_ADMIN_PASSWORD` | **yes** | Its temporary password; the first login asks for a new one |
+| `PLATFORM_ADMIN_EMAIL` | **yes** (a person's address, kept out of the tracked files) | Its e-mail address, the address alone (`platform-admin@example.com`). Imported as verified, so Keycloak never mails it to check it. The real address is a line `PLATFORM_ADMIN_EMAIL=<address>` of the organization secret `IDENTITY_ENV`, never a value in `helm/values-prod.yaml`: the chart keeps the key empty because its schema requires it, and the Deployment lists the Secret after the ConfigMap in `envFrom`, so the Secret's value wins. Without that line Keycloak does not start |
 | `SMTP_HOST` | no | Host of the mail relay that sends the verification mails (`mailpit` locally). Empty in the chart until a relay is chosen, so Keycloak does not start |
 | `SMTP_PORT` | no | Its port: `587` with STARTTLS, `465` with TLS, `1025` for the local Mailpit |
 | `SMTP_FROM` | no | Sender of the mails: the address alone, such as `no-reply@example.com`, on a domain the relay may send for (the display name `Chance` is fixed in the realm). Empty in the chart like the host |
 | `SMTP_SSL`, `SMTP_STARTTLS` | no | `true` or `false`: TLS from the first byte, or STARTTLS after connecting; never both |
 | `SMTP_AUTH` | no | `true` or `false`: log in at the relay. `true` needs one of the two above, so the password never travels in plain text |
 | `SMTP_USER`, `SMTP_PASSWORD` | **yes** | The relay's login. Required everywhere, also where `SMTP_AUTH` is `false` and Keycloak sends none (any value then) |
+| `GOOGLE_CLIENT_ID` | no | Client id of the Google OAuth client behind the login with Google (type *Web application*, ends in `.apps.googleusercontent.com`; "Setting up the Google client" below). Empty in the chart until the client exists, so Keycloak does not start. `compose.yaml` holds a stand-in |
+| `GOOGLE_CLIENT_SECRET` | **yes** | That client's secret; the chart's schema refuses it among the ConfigMap's settings |
 
 The entrypoint also refuses mail settings that Keycloak would accept at start and fail on at the first mail: a switch
 that is not exactly `true` or `false`, a port outside 1-65535, a sender that is not a bare address, a login without
-TLS or STARTTLS, and both of them at once.
+TLS or STARTTLS, and both of them at once. It checks the platform admin's address the same way, because an address
+that is imported as verified is never tested by a mail.
 
 Fixed in the image, not settings: PostgreSQL as the database, health and metrics on the management port 9000
 (`/health/started`, `/health/ready`, `/health/live`, `/metrics`), plain HTTP behind the gateway (`KC_HTTP_ENABLED`,
 `KC_PROXY_HEADERS=xforwarded`) and the local cache of a single replica.
+
+## Google login
+
+The login page shows a **Google** link with the user name and password form. While the realm has no organization,
+user name, password and *Forgot Password?* share one page; once it has one, the first page asks for the user name only
+and shows the link there, and the password follows on the second page. The link leads to
+`/realms/chance/broker/google/login`, Keycloak sends the browser on to Google with the client id and the scopes, and
+Google sends it back to `/realms/chance/broker/google/endpoint`.
+
+- **A new address.** The first Google login creates the account with Google's address, first name and last name.
+  Because `trustEmail` is on, the account's `email_verified` is what Google says about the address, so an address
+  Google has verified gets no verification mail from Keycloak. The user then joins a tenant like anybody else.
+
+### Setting up the Google client (at deploy)
+
+Whoever owns the Google Cloud project creates the client; Keycloak does not start until both of its values are set.
+
+1. [Google Cloud Console](https://console.cloud.google.com/), the project of Chance, *Google Auth Platform*.
+2. *Branding* (the consent screen): app name `Chance`, a support address and a developer contact address; the domain
+   of the public host under *Authorized domains* when the console asks for it.
+3. *Audience*: user type **External**. While the app is in *Testing*, add the Google accounts that should log in as
+   test users; *Publish app* opens it to every Google account.
+4. *Data Access*: the scopes `openid`, `.../auth/userinfo.email` and `.../auth/userinfo.profile`, nothing else.
+5. *Clients* → *Create client*, application type **Web application**. *Authorized redirect URIs*:
+   - `https://<public host>/realms/chance/broker/google/endpoint` for the cluster, with the host of `KC_HOSTNAME`
+     (Keycloak builds the redirect URI from it);
+   - `http://localhost:8081/realms/chance/broker/google/endpoint` for a local test with a real Google account.
+
+   *Authorized JavaScript origins* stay empty: Keycloak exchanges the code itself, not the browser. Copy the client id
+   and the client secret when Google shows them.
+6. Where the two values go:
+   - `GOOGLE_CLIENT_ID` into `env` of `helm/values-prod.yaml`; it is not a secret.
+   - `GOOGLE_CLIENT_SECRET` into the organization secret `IDENTITY_ENV` as one more line
+     `GOOGLE_CLIENT_SECRET=<secret>`, never into a values file.
+   - Locally, both into a second compose file kept outside the repository
+     (`docker compose -f compose.yaml -f <that file> up -d --build`), never into `compose.yaml`.
+7. A new database imports the provider with the realm. A realm that exists already gets it by hand, see "A realm that
+   exists already".
+8. Check: the login page shows *Google*, a login with a Google account ends in the web app, and the admin console
+   shows the account's address as verified.
 
 ## Run locally
 
@@ -82,12 +129,13 @@ docker compose down -v           # stop it and delete its data
 ```
 
 Mails go to Mailpit instead of a real mailbox: after a sign-up at
-`http://localhost:8081/realms/chance/account`, the verification mail is at http://localhost:8025. Nothing leaves the
-machine, and the mails are gone with the container.
+`http://localhost:8081/realms/chance/account`, the verification mail is at http://localhost:8025, and so is the link
+of *Forgot Password?*. Nothing leaves the machine, and the mails are gone with the container.
 
 The values in `compose.yaml` are for this machine only. The tenants service's local defaults
 (`AUTH_ISSUER=http://localhost:8081/realms/chance`, audience `chance`) match this setup, so it verifies the tokens of
-this Keycloak without further settings.
+this Keycloak without further settings. The *Google* link fails here: Google does not know the stand-in client of
+`compose.yaml`. Every other login works; a real client goes in as "Setting up the Google client" says.
 
 ## Tests
 
@@ -98,14 +146,18 @@ npm test                         # static checks of the realm, the entrypoint an
 npm run test:integration         # builds the image and checks the realm on a real Keycloak (needs Docker)
 ```
 
+The unit tests change the realm file one setting at a time and expect the realm check to name the problem (a
+weakened client, a secret written into the file, the password reset off, a second identity provider, a flow that links
+accounts silently, ...), and they run `docker-entrypoint.sh` with the settings it must refuse: a missing one, mail
+settings that would fail at the first mail, a platform admin's address that is none, a missing Google client.
+
 The integration tests start `compose.yaml` and check what the services rely on: the issuer and its signing keys,
-health and metrics on the management port only, the filled-in placeholders, what the `tenants` service account may and may not
-do (organizations, members and their role groups, nothing else) and that its token lacks the audience `chance`, that
-a person who signs up through Keycloak's form gets the verification mail (read back from Mailpit) and has neither a
-verified address nor a password until its link, that
-the tokens of `payments`, `markets`, `market-maker` and `tenants-markets` carry the audience but no right, and that a
-member's access token holds the requested organization with the member's group there, while the role in another
-organization stays out of it.
+health and metrics on the management port only, the filled-in placeholders, what the `tenants` service account may
+and may not do (organizations, members and their role groups, nothing else) and that its token lacks the audience
+`chance`, that a person who signs up through Keycloak's form gets the verification mail (read back from Mailpit) and
+has neither a verified address nor a password until its link, that the tokens of `payments`, `markets`,
+`market-maker` and `tenants-markets` carry the audience but no right, and that a member's access token holds the
+requested organization with the member's group there, while the role in another organization stays out of it.
 
 ## Metrics
 
@@ -123,27 +175,47 @@ Keycloak serves Prometheus metrics itself, with its own (Micrometer) names such 
 - **NetworkPolicy** (off by default). When it is on, the management port admits only the namespace
   `networkPolicy.metrics.namespace` (default `monitoring`); the HTTP port's rule stays as it was.
 
-## A realm imported before e-mail verification
+## A realm that exists already
 
-The realm file is imported only into an empty database. A Keycloak whose realm is older keeps it as it was: no
-verification mails, and the `SMTP_...` settings are never read. Locally, `docker compose down -v` and a new start
-import the current file. Where the data must stay, turn it on once: in the admin console (*Realm settings → Email*,
-then *Login → Verify email*), or with `kcadm.sh` in a shell inside the container, which has the settings in its
-environment already:
+The realm file is imported only into an empty database. A Keycloak whose realm is older keeps it as it was, and the
+settings that came later are never read. Locally, `docker compose down -v` and a new start import the current file.
+Where the data must stay, make the change once by hand: in the admin console, or with `kcadm.sh` in a shell inside
+the container, which has every setting in its environment already. Log in first, and remove the file at the end:
 
 ```bash
 kcadm=/opt/keycloak/bin/kcadm.sh
 cfg=(--config /tmp/kcadm.config)        # the home folder is read-only
 $kcadm config credentials "${cfg[@]}" --server http://localhost:8080 --realm master --user <admin>   # asks for the password
+# ... the commands below ...
+rm /tmp/kcadm.config                    # it holds the admin's token
+```
+
+**E-mail verification.** Console: *Realm settings → Email*, then *Login → Verify email*. Accounts from before stay
+unverified; Keycloak asks each for the mail link at its next login.
+
+```bash
 $kcadm update realms/chance "${cfg[@]}" -s verifyEmail=true \
   -s "smtpServer.host=$SMTP_HOST" -s "smtpServer.port=$SMTP_PORT" -s "smtpServer.from=$SMTP_FROM" \
   -s smtpServer.fromDisplayName=Chance -s "smtpServer.ssl=$SMTP_SSL" -s "smtpServer.starttls=$SMTP_STARTTLS" \
   -s "smtpServer.auth=$SMTP_AUTH" -s "smtpServer.user=$SMTP_USER" -s "smtpServer.password=$SMTP_PASSWORD"
 $kcadm get realms/chance "${cfg[@]}" --fields 'verifyEmail,smtpServer(*)'   # plain smtpServer prints an empty object
-rm /tmp/kcadm.config
 ```
 
-Accounts from before stay unverified; Keycloak asks each for the mail link at its next login.
+**The platform admin's address.** Console: *Users*, the platform admin: its address, *Email verified* on, a first and
+a last name.
+
+**Password reset and Google login.** Console: *Realm settings → Login → Forgot password*; *Identity providers →
+Google* with the client id and secret, the scopes `openid email profile`, *Trust Email* on, *Store tokens* off and
+the sync mode *Import*. The provider needs the Google client first ("Setting up the Google client").
+
+```bash
+$kcadm update realms/chance "${cfg[@]}" -s resetPasswordAllowed=true
+$kcadm create identity-provider/instances -r chance "${cfg[@]}" -s alias=google -s displayName=Google \
+  -s providerId=google -s enabled=true -s trustEmail=true -s storeToken=false -s hideOnLogin=false \
+  -s "config.clientId=$GOOGLE_CLIENT_ID" -s "config.clientSecret=$GOOGLE_CLIENT_SECRET" \
+  -s 'config.defaultScope=openid email profile' -s config.syncMode=IMPORT
+$kcadm get identity-provider/instances/google -r chance "${cfg[@]}"   # the secret shows as **********
+```
 
 ## Known limitations
 
@@ -154,12 +226,24 @@ Accounts from before stay unverified; Keycloak asks each for the mail link at it
 - The verification mail has Keycloak's default wording: it does not tell a person who never signed up to leave the
   link alone.
 - One replica only (local cache). A second one needs the distributed cache and a load-balancer-friendly setup.
+- The Google client is made at deploy, and both of its settings are required: until `GOOGLE_CLIENT_ID` is in
+  `values-prod.yaml` and `GOOGLE_CLIENT_SECRET` in `IDENTITY_ENV`, Keycloak does not start (exit 64).
+- `KC_HOSTNAME` and `CHANCE_WEB_URL` are empty in `values-prod.yaml` on purpose. Both are `https://<public host>`
+  (`KC_HOSTNAME` is the issuer without `/realms/chance`), and the pipeline fills them from the organization variable
+  `PUBLIC_HOST` (`host-values` in `ci-cd.yml`). A release without them does not start (`identity: missing settings:
+  KC_HOSTNAME CHANCE_WEB_URL`, exit 64) instead of issuing tokens and redirects for localhost.
+- A Google login whose address or user name an account holds already goes through Keycloak's built-in first-login
+  flow: it links Google to that account after a mailed link or the account's password, and its review page lets the
+  person edit the profile on the way.
 
 ## Delivery
 
 The organization's shared workflow runs the checks on every pull request and, on `main`, builds the image once and
-pushes it to Docker Hub; see [`.github/workflows/ci-cd.yml`](.github/workflows/ci-cd.yml). The Helm deploy with its
-smoke test (Keycloak ready, the realm imported) and the rollback on failure is switched off for now (`deploy: false`).
+pushes it to Docker Hub; see [`.github/workflows/ci-cd.yml`](.github/workflows/ci-cd.yml). The caller passes the
+organization variable `PUBLIC_HOST` and the two chart values built from it (`host-values`); the prod chart checks of
+a pull request use them too, with the stand-in host `public-host.invalid` where the variable is not visible. The Helm
+deploy with its smoke test (Keycloak ready, the realm imported) and the rollback on failure is switched off for now
+(`deploy: false`).
 
 ## Implementation notes
 
@@ -170,8 +254,32 @@ smoke test (Keycloak ready, the realm imported) and the rollback on failure is s
   the realm check requires the first and rejects the second.
 - `smtpServer` is a map of strings in Keycloak, so the port and the three switches are placeholders like the rest; a
   key the realm check does not list (`debug`, `authTokenClientSecret`, `replyTo`, ...) fails the check.
-- Every client secret is a required setting: a new one stops Keycloak at start (exit 64) until the Secret
-  `identity-env` holds it, so it goes into the organization secret `IDENTITY_ENV` before the deploy that brings it.
+- Every secret is a required setting: a new one stops Keycloak at start (exit 64) until the Secret `identity-env`
+  holds it, so it goes into the organization secret `IDENTITY_ENV` before the deploy that brings it. That is every
+  client secret, `SMTP_USER` and `SMTP_PASSWORD`, `GOOGLE_CLIENT_SECRET` and the platform admin's address
+  (`PLATFORM_ADMIN_EMAIL=<address>`); `SMTP_HOST`, `SMTP_FROM` and `GOOGLE_CLIENT_ID` stop it the same way until the
+  prod values hold them.
+- The other services of Chance read their secrets from the files of a mounted Secret (ADR-064); Keycloak keeps them
+  in environment variables (`envFrom`). Its options (`KC_DB_PASSWORD`, `KC_BOOTSTRAP_ADMIN_PASSWORD`) have no `*_FILE`
+  form, and the realm import fills its `${...}` placeholders (the client secrets, `PLATFORM_ADMIN_*`, `SMTP_*`,
+  `GOOGLE_*`) from the environment only. An entrypoint that read mounted files and exported them would put the values
+  back into the server's environment and gain nothing. Keycloak's file vault could hold the mail password and Google's
+  client secret, but neither the options nor the import's placeholders: it would split the secrets over two
+  mechanisms and needs an image built for it, so it is not used.
+- The Google provider in the realm file: its switches (`enabled`, `trustEmail`, `storeToken`,
+  `addReadTokenRoleOnCreate`, `authenticateByDefault`, `linkOnly`, `hideOnLogin`) are booleans, and `config` is a map
+  of strings with `clientId`, `clientSecret`, `defaultScope` and `syncMode` (`LEGACY`, `IMPORT` or `FORCE`). Keycloak
+  adds Google's `issuer` to the config itself and fails the import on another one, so the realm check allows no further
+  key. The Admin REST API shows the client secret as `**********`.
+- An import creates the flows before the identity providers, and a provider without a flow of its own uses the
+  realm's `firstBrokerLoginFlow`, Keycloak's `first broker login`: a profile review, then `idp-create-user-if-unique`,
+  or for an existing account `idp-confirm-link` followed by `idp-email-verification` or the account's password
+  (`idp-username-password-form`) with its second factor.
+- `trustEmail`: a new Google user's `emailVerified` is Google's `email_verified` claim. With `syncMode` `IMPORT` that
+  happens once, when the account is created; `FORCE` would repeat it, and take the address from Google, at every login.
+- The login page lists the providers that belong to no organization as links `social-<alias>`, on the first page in
+  either layout ("Google login"). The broker paths are `/realms/{realm}/broker/{alias}/login` and
+  `/realms/{realm}/broker/{alias}/endpoint`.
 - Why a scope of our own instead of the built-in `organization` (Keycloak 26.8.2, from its source and documentation):
   an import creates the built-in scopes only when the file defines none, unless the realm attribute
   `CreateDefaultClientScopes` is `true`, and a file scope named like a built-in one would then exist twice. A request

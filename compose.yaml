@@ -2,7 +2,7 @@
 #   docker compose up -d --build
 # Realm "chance": http://localhost:8081/realms/chance, the issuer the tenants service expects when it runs locally.
 # Admin console: http://localhost:8081/admin. Management port: http://localhost:9001/health/ready and /metrics.
-# Mails Keycloak sends (the verification mail of a sign-up): http://localhost:8025, kept by Mailpit.
+# Mails Keycloak sends (verification after a sign-up, the password reset link): http://localhost:8025, kept by Mailpit.
 # Every password and secret here is for local development only; the real ones are in the Secret identity-env.
 name: chance-identity
 
@@ -44,6 +44,8 @@ services:
       TENANTS_MARKETS_CLIENT_SECRET: tenants-markets-local-secret # hooks:allow local development only
       PLATFORM_ADMIN_USERNAME: platform-admin
       PLATFORM_ADMIN_PASSWORD: platform-admin-local # hooks:allow local development only
+      # imported as verified, so nothing is mailed to it
+      PLATFORM_ADMIN_EMAIL: platform-admin@chance.localhost # hooks:allow local development only
       # Plain SMTP to the mail catcher below, inside the compose network: no TLS, no login. The login is still set,
       # because the entrypoint wants every setting; with SMTP_AUTH "false" Keycloak never sends it.
       SMTP_HOST: mailpit
@@ -54,6 +56,10 @@ services:
       SMTP_AUTH: "false"
       SMTP_USER: mailpit-local # hooks:allow local development only
       SMTP_PASSWORD: mailpit-local-unused # hooks:allow local development only
+      # Stand-ins for a Google OAuth client nobody made for this machine: Google turns the login page's Google button
+      # away, and every local account logs in as before.
+      GOOGLE_CLIENT_ID: chance-local-placeholder.apps.googleusercontent.com # hooks:allow local development only
+      GOOGLE_CLIENT_SECRET: google-local-placeholder-not-a-secret # hooks:allow local development only
       JAVA_OPTS_KC_HEAP: -XX:MaxRAMPercentage=70
     # Hardened as in the cluster: a read-only file system with writable temporary folders only.
     read_only: true

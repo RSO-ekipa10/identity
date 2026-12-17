@@ -42,6 +42,12 @@ jobs:
       dockerhub-username: ${{ vars.DOCKERHUB_USERNAME }}
       azure-client-id: ${{ vars.AZURE_CLIENT_ID }}
       sha: ${{ inputs.sha }}
+      # Keycloak's own address (the issuer of every token) and the web app's are the public host; values-prod.yaml
+      # leaves both empty.
+      public-host: ${{ vars.PUBLIC_HOST }}
+      host-values: |
+        env.KC_HOSTNAME=https://{host}
+        env.CHANCE_WEB_URL=https://{host}
     secrets:
       # Named secrets only, no "inherit".
       dockerhub-token: ${{ secrets.DOCKERHUB_TOKEN }}

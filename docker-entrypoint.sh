@@ -5,6 +5,8 @@ set -euo pipefail
 
 # The mail login is required like the rest, also where the server takes none (SMTP_AUTH=false ignores it): left empty
 # against a real relay, Keycloak would start, look healthy and fail at the first verification mail.
+# The Google client exists only once somebody made it for a deploy; a machine without one sets two stand-ins, and
+# Google then turns its button away while every other login works.
 required=(
   KC_DB_URL
   KC_DB_USERNAME
@@ -20,6 +22,7 @@ required=(
   TENANTS_MARKETS_CLIENT_SECRET
   PLATFORM_ADMIN_USERNAME
   PLATFORM_ADMIN_PASSWORD
+  PLATFORM_ADMIN_EMAIL
   SMTP_HOST
   SMTP_PORT
   SMTP_FROM
@@ -28,6 +31,8 @@ required=(
   SMTP_AUTH
   SMTP_USER
   SMTP_PASSWORD
+  GOOGLE_CLIENT_ID
+  GOOGLE_CLIENT_SECRET
 )
 
 refuse() {
@@ -49,9 +54,14 @@ done
 if [[ ! "$SMTP_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$SMTP_PORT < 1 || 10#$SMTP_PORT > 65535 )); then
   refuse "SMTP_PORT must be a port from 1 to 65535"
 fi
+address='^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$'
 # The address alone: the display name is fixed in the realm (fromDisplayName).
-if [[ ! "$SMTP_FROM" =~ ^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$ ]]; then
+if [[ ! "$SMTP_FROM" =~ $address ]]; then
   refuse "SMTP_FROM must be an address alone, such as no-reply@example.com"
+fi
+# Imported as verified, so no mail ever tests it: a typo here shows only when the admin needs a mail.
+if [[ ! "$PLATFORM_ADMIN_EMAIL" =~ $address ]]; then
+  refuse "PLATFORM_ADMIN_EMAIL must be an address alone, such as platform-admin@example.com"
 fi
 # The relay's password never goes over a plain connection: TLS from the start (usually 465) or STARTTLS (587).
 if [[ "$SMTP_AUTH" == "true" && "$SMTP_SSL" != "true" && "$SMTP_STARTTLS" != "true" ]]; then

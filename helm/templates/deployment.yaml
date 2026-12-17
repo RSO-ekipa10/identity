@@ -47,9 +47,14 @@ spec:
             - name: management
               containerPort: 9000
               protocol: TCP
+          # The Secret comes last: of a name both sources hold, Kubernetes keeps the last one's value. The ConfigMap has
+          # PLATFORM_ADMIN_EMAIL empty, and the real address is only in the Secret.
           envFrom:
             - configMapRef:
                 name: {{ include "identity.fullname" . }}
+            # Variables, not mounted files: Keycloak has no *_FILE form of its options (KC_DB_PASSWORD,
+            # KC_BOOTSTRAP_ADMIN_PASSWORD), and the realm import fills its ${...} placeholders from the environment
+            # only.
             - secretRef:
                 name: {{ .Values.existingSecret }}
                 optional: true

@@ -150,6 +150,23 @@ describe("the imported realm", () => {
     expect((await fetch(`${BASE}/metrics`)).status).toBe(404);
   });
 
+  it("imports the first platform admin complete, with only its temporary password left to change", async () => {
+    const admin = await masterToken();
+    const [user] = (await api(admin, "GET", "/users?username=platform-admin&exact=true")).json as Json[];
+    expect(user).toMatchObject({
+      email: "platform-admin@chance.localhost",
+      emailVerified: true,
+      firstName: "Platform",
+      lastName: "Admin",
+      enabled: true,
+      requiredActions: ["UPDATE_PASSWORD"],
+    });
+    const credentials = (await api(admin, "GET", `/users/${user?.["id"]}/credentials`)).json as Json[];
+    expect(credentials.map((credential) => credential["type"])).toEqual(["password"]);
+    const roles = (await api(admin, "GET", `/users/${user?.["id"]}/role-mappings/realm`)).json as Json[];
+    expect(roles.map((role) => role["name"])).toContain("platform-admin");
+  });
+
   it("has the placeholders filled in, also where they are part of a longer value", async () => {
     const [web] = (await api(await masterToken(), "GET", "/clients?clientId=web")).json as Json[];
     expect(web).toMatchObject({ publicClient: true, redirectUris: ["http://localhost:5173/*"], webOrigins: ["http://localhost:5173"] });

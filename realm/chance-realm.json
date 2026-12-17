@@ -8,6 +8,7 @@
   "registrationEmailAsUsername": false,
   "loginWithEmailAllowed": true,
   "duplicateEmailsAllowed": false,
+  "resetPasswordAllowed": true,
   "verifyEmail": true,
   "smtpServer": {
     "host": "${SMTP_HOST}",
@@ -270,6 +271,26 @@
       ]
     }
   ],
+  "identityProviders": [
+    {
+      "alias": "google",
+      "displayName": "Google",
+      "providerId": "google",
+      "enabled": true,
+      "trustEmail": true,
+      "storeToken": false,
+      "addReadTokenRoleOnCreate": false,
+      "authenticateByDefault": false,
+      "linkOnly": false,
+      "hideOnLogin": false,
+      "config": {
+        "clientId": "${GOOGLE_CLIENT_ID}",
+        "clientSecret": "${GOOGLE_CLIENT_SECRET}",
+        "defaultScope": "openid email profile",
+        "syncMode": "IMPORT"
+      }
+    }
+  ],
   "users": [
     {
       "username": "service-account-tenants",
@@ -281,6 +302,10 @@
     },
     {
       "username": "${PLATFORM_ADMIN_USERNAME}",
+      "email": "${PLATFORM_ADMIN_EMAIL}",
+      "emailVerified": true,
+      "firstName": "Platform",
+      "lastName": "Admin",
       "enabled": true,
       "realmRoles": ["platform-admin"],
       "requiredActions": ["UPDATE_PASSWORD"],

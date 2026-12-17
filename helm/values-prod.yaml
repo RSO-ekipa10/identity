@@ -2,17 +2,23 @@
 replicaCount: 1
 
 env:
-  # Both depend on the public host and are set at deploy time; leave them empty here. KC_HOSTNAME is the issuer of
-  # every token (AUTH_ISSUER of the services without /realms/chance); CHANCE_WEB_URL is where the web app runs. Left
-  # empty, Keycloak refuses to start ("missing settings: KC_HOSTNAME CHANCE_WEB_URL", exit 64) instead of issuing
-  # tokens and redirects for the development address of values.yaml.
+  # Both are https://<public host>. The pipeline fills them from the organization variable PUBLIC_HOST (host-values
+  # in ci-cd.yml); leave them empty here. KC_HOSTNAME is the issuer of every token (AUTH_ISSUER of the services
+  # without /realms/chance); CHANCE_WEB_URL is where the web app runs. Left empty, Keycloak refuses to start
+  # ("missing settings: KC_HOSTNAME CHANCE_WEB_URL", exit 64) instead of issuing tokens and redirects for the
+  # development address of values.yaml.
   KC_HOSTNAME: ""
   CHANCE_WEB_URL: ""
   KC_LOG_CONSOLE_OUTPUT: json
+  # Stays empty: the real address is in the Secret identity-env (PLATFORM_ADMIN_EMAIL=<address> in IDENTITY_ENV),
+  # which the Deployment lists after this ConfigMap.
+  PLATFORM_ADMIN_EMAIL: ""
   # Set when the mail relay is chosen; port, STARTTLS and the login switch come from values.yaml, the login itself
   # from the Secret identity-env (SMTP_USER, SMTP_PASSWORD).
   SMTP_HOST: ""
   SMTP_FROM: ""
+  # Set once the Google OAuth client exists; its secret goes into the Secret identity-env (GOOGLE_CLIENT_SECRET).
+  GOOGLE_CLIENT_ID: ""
 
 resources:
   requests:

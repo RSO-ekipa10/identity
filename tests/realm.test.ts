@@ -2,7 +2,18 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { REALM_PLACEHOLDERS, SMTP_SETTINGS, TOKEN_CLIENTS, checkRealm, placeholdersIn } from "../src/realm-check.js";
+import {
+  FIRST_BROKER_LOGIN_FLOW,
+  GOOGLE_SCOPES,
+  GOOGLE_SETTINGS,
+  PLATFORM_ADMIN,
+  REALM_PLACEHOLDERS,
+  RESET_CREDENTIALS_FLOW,
+  SMTP_SETTINGS,
+  TOKEN_CLIENTS,
+  checkRealm,
+  placeholdersIn,
+} from "../src/realm-check.js";
 import type { Realm } from "../src/realm-check.js";
 
 const read = (file: string): string => readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
@@ -37,6 +48,16 @@ const mutated = (change: (r: Json) => void): string[] => {
   change(copy);
   return checkRealm(copy);
 };
+/** A top-level flow as a change might add it to the file. */
+const addFlow = (r: Json, alias: string, ...steps: Json[]): void => {
+  r["authenticationFlows"] = [...(r["authenticationFlows"] ?? []), { alias, providerId: "basic-flow", topLevel: true, builtIn: false, authenticationExecutions: steps }];
+};
+type Weakening = [name: string, change: (r: Json) => void, expected: RegExp];
+/** The realm with one change must give a problem that matches. */
+const expectProblem = (change: (r: Json) => void, expected: RegExp): void => {
+  const problems = mutated(change);
+  expect(problems.some((problem) => expected.test(problem)), problems.join("\n")).toBe(true);
+};
 
 describe("the realm file", () => {
   it("passes every check", () => {
@@ -51,7 +72,7 @@ describe("the realm file", () => {
 describe("the checks catch a weakened realm", () => {
   const organizationScope = (r: Json): Json => r["clientScopes"][0];
   const tenantsAccount = (r: Json): Json => r["users"].find((u: Json) => u["serviceAccountClientId"] === "tenants");
-  const cases: [string, (r: Json) => void, RegExp][] = [
+  const cases: Weakening[] = [
     ["organizations off", (r) => (r["organizationsEnabled"] = false), /organizations must be on/],
     ["TLS not required", (r) => (r["sslRequired"] = "none"), /sslRequired/],
     ["no brute-force protection", (r) => (r["bruteForceProtected"] = false), /brute-force/],
@@ -210,10 +231,7 @@ describe("the checks catch a weakened realm", () => {
     ["a missing tenants client", (r) => (r["clients"] = r["clients"].filter((c: Json) => c["clientId"] !== "tenants")), /client "tenants" is missing/],
   ];
 
-  it.each(cases)("%s", (_name, change, expected) => {
-    const problems = mutated(change);
-    expect(problems.some((problem) => expected.test(problem)), problems.join("\n")).toBe(true);
-  });
+  it.each(cases)("%s", (_name, change, expected) => expectProblem(change, expected));
 });
 
 describe("the service accounts that only get tokens", () => {
@@ -278,7 +296,7 @@ describe("e-mail verification", () => {
     expect(smtp(r)["fromDisplayName"]).toBe("Chance");
   });
 
-  const weakened: [string, (r: Json) => void, RegExp][] = [
+  const weakened: Weakening[] = [
     ["verification switched off", (r) => (r["verifyEmail"] = false), /^verifyEmail must be true/],
     ["verification left out", (r) => delete r["verifyEmail"], /^verifyEmail must be true/],
     ["verification as the string \"true\"", (r) => (r["verifyEmail"] = "true"), /^verifyEmail must be true/],
@@ -299,13 +317,171 @@ describe("e-mail verification", () => {
     ["another key, even with a placeholder", (r) => (smtp(r)["replyTo"] = "${SMTP_FROM}"), /^smtpServer\.replyTo is not allowed \(only host, .*fromDisplayName\)$/],
   ];
 
-  it.each(weakened)("the check refuses %s", (_name, change, expected) => {
-    const problems = mutated(change);
-    expect(problems.some((problem) => expected.test(problem)), problems.join("\n")).toBe(true);
-  });
+  it.each(weakened)("the check refuses %s", (_name, change, expected) => expectProblem(change, expected));
 
   it("calls a literal host a leak, another setting's placeholder only wrong", () => {
     expect(mutated((r) => (smtp(r)["host"] = "${SMTP_FROM}"))).toContain("smtpServer.host must be the placeholder ${SMTP_HOST}");
+  });
+});
+
+describe("password reset", () => {
+  it("is on, and the flow behind it is Keycloak's own", () => {
+    const r: Json = realm();
+    expect(r["registrationAllowed"]).toBe(true);
+    expect(r["resetPasswordAllowed"]).toBe(true);
+    expect(r["resetCredentialsFlow"]).toBeUndefined();
+    expect(JSON.stringify(r)).not.toContain(`"alias":"${RESET_CREDENTIALS_FLOW}"`);
+  });
+
+  const weakened: Weakening[] = [
+    ["the reset switched off", (r) => (r["resetPasswordAllowed"] = false), /^resetPasswordAllowed must be true while people sign up themselves/],
+    ["the reset left out", (r) => delete r["resetPasswordAllowed"], /^resetPasswordAllowed must be true/],
+    ["the reset as the string \"true\"", (r) => (r["resetPasswordAllowed"] = "true"), /^resetPasswordAllowed must be true/],
+    ["another flow bound for the reset", (r) => (r["resetCredentialsFlow"] = "browser"), /^resetCredentialsFlow must be Keycloak's "reset credentials" or left out \(has: browser\)$/],
+    ["a flow bound that is not even a name", (r) => (r["resetCredentialsFlow"] = { alias: "browser" }), /^resetCredentialsFlow must be .* \(has: \{"alias":"browser"\}\)$/],
+    ["a reset flow of the file's own under Keycloak's name", (r) => addFlow(r, RESET_CREDENTIALS_FLOW), /^authentication flow "reset credentials": must not be defined in the file/],
+  ];
+
+  it.each(weakened)("the check refuses %s", (_name, change, expected) => expectProblem(change, expected));
+
+  it("takes the built-in flow named in the file as well", () => {
+    expect(mutated((r) => (r["resetCredentialsFlow"] = RESET_CREDENTIALS_FLOW))).toEqual([]);
+  });
+
+  it("asks for nothing while nobody can sign up", () => {
+    const closed = mutated((r) => {
+      r["registrationAllowed"] = false;
+      r["resetPasswordAllowed"] = false;
+      r["resetCredentialsFlow"] = "browser";
+    });
+    expect(closed).toEqual([]);
+  });
+});
+
+describe("Google login", () => {
+  const google = (r: Json): Json => r["identityProviders"].find((provider: Json) => provider["alias"] === "google");
+  const config = (r: Json): Json => google(r)["config"];
+  const github = (): Json => ({ alias: "github", providerId: "github", enabled: true, config: { clientId: "${GOOGLE_CLIENT_ID}", clientSecret: "${GOOGLE_CLIENT_SECRET}" } });
+
+  it("is on the login page next to the password form, with its client from the environment and Google's verified address trusted", () => {
+    const r: Json = realm();
+    expect(r["identityProviders"]).toHaveLength(1);
+    expect(google(r)).toMatchObject({
+      providerId: "google",
+      enabled: true,
+      trustEmail: true,
+      hideOnLogin: false,
+      linkOnly: false,
+      authenticateByDefault: false,
+      storeToken: false,
+      addReadTokenRoleOnCreate: false,
+    });
+    for (const [key, setting] of Object.entries(GOOGLE_SETTINGS)) {
+      expect(config(r)[key], key).toBe(`\${${setting}}`);
+      expect(REALM_PLACEHOLDERS, setting).toContain(setting);
+    }
+    expect(config(r)["defaultScope"].split(" ").sort()).toEqual([...GOOGLE_SCOPES].sort());
+    expect(Object.keys(config(r)).sort()).toEqual(["clientId", "clientSecret", "defaultScope", "syncMode"]);
+    expect(config(r)["syncMode"]).toBe("IMPORT");
+  });
+
+  const weakened: Weakening[] = [
+    ["a realm without the provider", (r) => delete r["identityProviders"], /^identity provider google: exactly one is required \(has: 0\)$/],
+    ["Google listed twice", (r) => r["identityProviders"].push({ ...google(r) }), /^identity provider google: exactly one is required \(has: 2\)$/],
+    ["a second provider", (r) => r["identityProviders"].push(github()), /^identity provider github: not allowed \(the only one is "google"/],
+    ["a provider entry that is no object", (r) => r["identityProviders"].push("google"), /^identity provider that is not an object: not allowed/],
+    ["Google through the generic OpenID Connect provider", (r) => (google(r)["providerId"] = "oidc"), /^identity provider google: providerId must be "google" .*has: oidc\)$/],
+    ["the provider disabled", (r) => (google(r)["enabled"] = false), /^identity provider google: must be enabled$/],
+    ["Google's address not trusted", (r) => (google(r)["trustEmail"] = false), /^identity provider google: trustEmail must be true/],
+    ["trustEmail left to Keycloak's default", (r) => delete google(r)["trustEmail"], /^identity provider google: trustEmail must be true/],
+    ["the button hidden on the login page", (r) => (google(r)["hideOnLogin"] = true), /^identity provider google: hideOnLogin must be off \(the login page offers Google/],
+    ["Google only for linking", (r) => (google(r)["linkOnly"] = true), /^identity provider google: linkOnly must be off/],
+    ["every login sent to Google", (r) => (google(r)["authenticateByDefault"] = true), /^identity provider google: authenticateByDefault must be off \(every login would go to Google/],
+    ["Google's tokens stored", (r) => (google(r)["storeToken"] = true), /^identity provider google: storeToken must be off \(Google's tokens are not kept\)$/],
+    ["a role to read Google's tokens", (r) => (google(r)["addReadTokenRoleOnCreate"] = true), /^identity provider google: addReadTokenRoleOnCreate must be off/],
+    ["a flow after the first login", (r) => (google(r)["postBrokerLoginFlowAlias"] = "browser"), /^identity provider google: postBrokerLoginFlowAlias must be left out \(has: browser\)$/],
+    ["a client id written into the file", (r) => (config(r)["clientId"] = "1234-abc.apps.googleusercontent.com"), /^identity provider google: config\.clientId must be the placeholder \$\{GOOGLE_CLIENT_ID\} \(a literal/],
+    ["a client secret written into the file", (r) => (config(r)["clientSecret"] = "hunter2hunter2"), /^identity provider google: config\.clientSecret must be the placeholder \$\{GOOGLE_CLIENT_SECRET\} \(a literal/],
+    ["no client secret", (r) => delete config(r)["clientSecret"], /^identity provider google: config\.clientSecret must be the placeholder \$\{GOOGLE_CLIENT_SECRET\}$/],
+    ["the client id's setting as the secret", (r) => (config(r)["clientSecret"] = "${GOOGLE_CLIENT_ID}"), /^identity provider google: config\.clientSecret must be the placeholder \$\{GOOGLE_CLIENT_SECRET\}$/],
+    ["the secret of one of our own clients", (r) => (config(r)["clientSecret"] = "${TENANTS_CLIENT_SECRET}"), /^identity provider google: config\.clientSecret must be the placeholder \$\{GOOGLE_CLIENT_SECRET\}$/],
+    ["no config at all", (r) => delete google(r)["config"], /^identity provider google: config\.clientId must be the placeholder \$\{GOOGLE_CLIENT_ID\}$/],
+    ["the address left out of the scopes", (r) => (config(r)["defaultScope"] = "openid profile"), /^identity provider google: config\.defaultScope must be "openid email profile", in any order \(has: openid profile\)$/],
+    ["offline access asked of Google", (r) => (config(r)["defaultScope"] = "openid email profile offline_access"), /config\.defaultScope must be "openid email profile"/],
+    ["no scopes", (r) => delete config(r)["defaultScope"], /config\.defaultScope must be "openid email profile", in any order \(has: none\)$/],
+    ["the profile overwritten at every login", (r) => (config(r)["syncMode"] = "FORCE"), /^identity provider google: config\.syncMode must be "IMPORT" .*has: FORCE\)$/],
+    ["an issuer that is not Google's", (r) => (config(r)["issuer"] = "https://accounts.example.com"), /^identity provider google: config\.issuer is not allowed \(only clientId, clientSecret, defaultScope, syncMode\)$/],
+    ["a refresh token from Google", (r) => (config(r)["offlineAccess"] = "true"), /^identity provider google: config\.offlineAccess is not allowed/],
+    ["Keycloak's first-login flow redefined by the file", (r) => addFlow(r, FIRST_BROKER_LOGIN_FLOW), /^authentication flow "first broker login": must not be defined in the file/],
+    [
+      "a flow that links without asking",
+      (r) => addFlow(r, "silent link", { authenticator: "idp-auto-link", authenticatorFlow: false, requirement: "REQUIRED", priority: 10 }),
+      /^authentication flow "silent link": the step idp-auto-link is not allowed/,
+    ],
+  ];
+
+  it.each(weakened)("the check refuses %s", (_name, change, expected) => expectProblem(change, expected));
+
+  it("takes the scopes in another order", () => {
+    expect(mutated((r) => (config(r)["defaultScope"] = "profile  email openid"))).toEqual([]);
+  });
+
+  it("has its client id in the chart's ConfigMap and its secret only in the Secret; compose.yaml holds stand-ins for both", () => {
+    const compose = read("compose.yaml");
+    expect(compose).toMatch(/^\s+GOOGLE_CLIENT_ID: \S+\.apps\.googleusercontent\.com # hooks:allow local development only$/m);
+    expect(compose).toMatch(/^\s+GOOGLE_CLIENT_SECRET: \S+ # hooks:allow local development only$/m);
+    const env = (JSON.parse(read("helm/values.schema.json")) as Json)["properties"]["env"];
+    const notInConfigMap: string[] = env["propertyNames"]["not"]["enum"];
+    expect(env["required"]).toContain("GOOGLE_CLIENT_ID");
+    expect(notInConfigMap).not.toContain("GOOGLE_CLIENT_ID");
+    expect(env["required"]).not.toContain("GOOGLE_CLIENT_SECRET");
+    expect(notInConfigMap).toContain("GOOGLE_CLIENT_SECRET");
+    expect(read("helm/values.yaml")).toMatch(/^ {2}GOOGLE_CLIENT_ID: ""$/m);
+    // prod: empty until the client exists, then its id
+    expect(read("helm/values-prod.yaml")).toMatch(/^ {2}GOOGLE_CLIENT_ID: (""|\S+\.apps\.googleusercontent\.com)$/m);
+  });
+});
+
+describe("the first platform admin", () => {
+  const admin = (r: Json): Json => r["users"].find((user: Json) => user["username"] === PLATFORM_ADMIN.username);
+
+  it("is imported complete: its address from the environment and verified, a name, and only the password left to change", () => {
+    expect(admin(realm())).toMatchObject({
+      email: "${PLATFORM_ADMIN_EMAIL}",
+      emailVerified: true,
+      firstName: "Platform",
+      lastName: "Admin",
+      requiredActions: ["UPDATE_PASSWORD"],
+    });
+    expect(REALM_PLACEHOLDERS).toContain("PLATFORM_ADMIN_EMAIL");
+  });
+
+  const incomplete: Weakening[] = [
+    ["without an address", (r) => delete admin(r)["email"], /^platform admin: email must be the placeholder \$\{PLATFORM_ADMIN_EMAIL\}/],
+    ["with an address written into the file", (r) => (admin(r)["email"] = "admin@example.com"), /^platform admin: email must be the placeholder/],
+    ["with the mail sender as its address", (r) => (admin(r)["email"] = "${SMTP_FROM}"), /^platform admin: email must be the placeholder/],
+    ["with an unverified address", (r) => (admin(r)["emailVerified"] = false), /^platform admin: emailVerified must be true/],
+    ["with emailVerified left out", (r) => delete admin(r)["emailVerified"], /^platform admin: emailVerified must be true/],
+    ["without a first name", (r) => delete admin(r)["firstName"], /^platform admin: firstName must be a name written in the file/],
+    ["with a blank last name", (r) => (admin(r)["lastName"] = " "), /^platform admin: lastName must be a name written in the file/],
+    ["with a name from the environment", (r) => (admin(r)["lastName"] = "${PLATFORM_ADMIN_USERNAME}"), /^platform admin: lastName must be a name written in the file/],
+    ["that also has to update its profile", (r) => admin(r)["requiredActions"].push("UPDATE_PROFILE"), /^platform admin: UPDATE_PASSWORD is its only required action \(has: UPDATE_PASSWORD, UPDATE_PROFILE\)$/],
+    ["that also has to verify its address", (r) => admin(r)["requiredActions"].unshift("VERIFY_EMAIL"), /^platform admin: UPDATE_PASSWORD is its only required action/],
+    ["under a fixed user name", (r) => (admin(r)["username"] = "root"), /^platform admin: no user is named \$\{PLATFORM_ADMIN_USERNAME\}$/],
+  ];
+
+  it.each(incomplete)("the check refuses one %s", (_name, change, expected) => expectProblem(change, expected));
+
+  it("has a local address in compose.yaml and an empty key in the chart; the real one is in the Secret, which envFrom lists last", () => {
+    expect(read("compose.yaml")).toMatch(/^\s+PLATFORM_ADMIN_EMAIL: platform-admin@chance\.localhost # hooks:allow local development only$/m);
+    const env = (JSON.parse(read("helm/values.schema.json")) as Json)["properties"]["env"];
+    // Required and not refused: the ConfigMap has to hold the key, empty.
+    expect(env["required"]).toContain("PLATFORM_ADMIN_EMAIL");
+    expect(env["propertyNames"]["not"]["enum"]).not.toContain("PLATFORM_ADMIN_EMAIL");
+    for (const values of ["helm/values.yaml", "helm/values-prod.yaml"]) expect(read(values), values).toMatch(/^ {2}PLATFORM_ADMIN_EMAIL: ""$/m);
+    // Of a name in several envFrom sources Kubernetes keeps the value of the last.
+    const envFrom = /^ {10}envFrom:\n((?: {12}.*\n)+)/m.exec(read("helm/templates/deployment.yaml"))?.[1] ?? "";
+    expect([...envFrom.matchAll(/^ {12}- (\w+):$/gm)].map((match) => match[1])).toEqual(["configMapRef", "secretRef"]);
   });
 });
 
@@ -319,14 +495,15 @@ describe("the image", () => {
     const compose = read("compose.yaml");
     const schema = JSON.parse(read("helm/values.schema.json")) as Json;
     const notInConfigMap: string[] = schema["properties"]["env"]["propertyNames"]["not"]["enum"];
-    for (const name of REALM_PLACEHOLDERS.filter((placeholder) => /SECRET|PASSWORD/.test(placeholder))) {
+    // The relay's user name counts too: with some relays it is an access key id.
+    for (const name of REALM_PLACEHOLDERS.filter((placeholder) => /SECRET|PASSWORD|^SMTP_USER$/.test(placeholder))) {
       expect(compose, name).toMatch(new RegExp(`^\\s+${name}: \\S+ # hooks:allow local development only$`, "m"));
       expect(notInConfigMap, name).toContain(name);
       expect(read("helm/values.yaml"), name).toContain(name);
     }
   });
 
-  describe("its entrypoint checks the mail settings before Keycloak starts", () => {
+  describe("its entrypoint checks the settings before Keycloak starts", () => {
     const script = fileURLToPath(new URL("../docker-entrypoint.sh", import.meta.url));
     const start = (env: NodeJS.ProcessEnv) => spawnSync("bash", [script], { env, encoding: "utf8" });
     // Past every check the script execs Keycloak, which this machine does not have: bash answers 127.
@@ -340,6 +517,7 @@ describe("the image", () => {
       SMTP_SSL: "false",
       SMTP_STARTTLS: "true",
       SMTP_AUTH: "true",
+      PLATFORM_ADMIN_EMAIL: "platform-admin@chance.example",
     });
 
     it("reads the settings it requires from one list", () => {
@@ -371,12 +549,33 @@ describe("the image", () => {
       ["a sender with a display name", { SMTP_FROM: "Chance <no-reply@chance.example>" }, /SMTP_FROM must be an address alone/],
       ["a login over a plain connection", { SMTP_STARTTLS: "false" }, /^identity: SMTP_AUTH=true needs SMTP_SSL=true or SMTP_STARTTLS=true$/m],
       ["TLS and STARTTLS at once", { SMTP_SSL: "true" }, /^identity: SMTP_SSL and SMTP_STARTTLS are both true: choose one$/m],
+      ["no address for the platform admin", { PLATFORM_ADMIN_EMAIL: "" }, /^identity: missing settings: PLATFORM_ADMIN_EMAIL$/m],
+      ["a name as the platform admin's address", { PLATFORM_ADMIN_EMAIL: "Platform Admin" }, /^identity: PLATFORM_ADMIN_EMAIL must be an address alone/m],
+      ["a platform admin's address without a domain", { PLATFORM_ADMIN_EMAIL: "platform-admin@" }, /PLATFORM_ADMIN_EMAIL must be an address alone/],
+      ["a platform admin's address with a display name", { PLATFORM_ADMIN_EMAIL: "Admin <platform-admin@chance.example>" }, /PLATFORM_ADMIN_EMAIL must be an address alone/],
+      ["no Google client id", { GOOGLE_CLIENT_ID: "" }, /^identity: missing settings: GOOGLE_CLIENT_ID$/m],
+      ["no Google client secret", { GOOGLE_CLIENT_SECRET: undefined }, /^identity: missing settings: GOOGLE_CLIENT_SECRET$/m],
+      ["neither half of the Google client", { GOOGLE_CLIENT_ID: undefined, GOOGLE_CLIENT_SECRET: "" }, /^identity: missing settings: GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET$/m],
+      // What the prod chart renders when the pipeline did not fill in the public host.
+      ["an empty public address (KC_HOSTNAME)", { KC_HOSTNAME: "" }, /^identity: missing settings: KC_HOSTNAME$/m],
+      ["an empty web address (CHANCE_WEB_URL)", { CHANCE_WEB_URL: "" }, /^identity: missing settings: CHANCE_WEB_URL$/m],
+      ["both public addresses empty", { KC_HOSTNAME: "", CHANCE_WEB_URL: "" }, /^identity: missing settings: KC_HOSTNAME CHANCE_WEB_URL$/m],
     ])("refuses %s", (_name, change, message) => {
       const result = start({ ...relay(), ...change });
       expect(result.status).toBe(64);
       expect(result.stderr).toMatch(message);
       expect(result.stdout).toBe("");
     });
+  });
+
+  it("gets its public addresses from the pipeline: empty in the prod values, built from the public host by the workflow", () => {
+    const prod = read("helm/values-prod.yaml");
+    const workflow = read(".github/workflows/ci-cd.yml");
+    expect(workflow).toMatch(/^ {6}public-host: \$\{\{ vars\.PUBLIC_HOST \}\}$/m);
+    for (const key of ["KC_HOSTNAME", "CHANCE_WEB_URL"]) {
+      expect(prod, key).toMatch(new RegExp(`^ {2}${key}: ""$`, "m"));
+      expect(workflow, key).toMatch(new RegExp(`^ {8}env\\.${key}=https://\\{host\\}$`, "m"));
+    }
   });
 
   it("serves Prometheus metrics on the management port only: built in, annotated, admitted for monitoring, not in the Service", () => {
