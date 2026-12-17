@@ -90,8 +90,8 @@ function oneTimeCode(secret: string): string {
 }
 
 /** Creates the organization of a tenant as the tenants service does (alias = tenant id) and returns its id. */
-async function createOrganization(tenants: string, tenantId: string): Promise<string> {
-  expect((await api(tenants, "POST", "/organizations", { name: tenantId, alias: tenantId, description: "Acme", enabled: true })).status).toBe(201);
+async function createOrganization(tenants: string, tenantId: string, more: Json = {}): Promise<string> {
+  expect((await api(tenants, "POST", "/organizations", { name: tenantId, alias: tenantId, description: "Acme", enabled: true, ...more })).status).toBe(201);
   const found = (await api(tenants, "GET", `/organizations?search=${tenantId}&exact=true`)).json as Json[];
   expect(found).toHaveLength(1);
   return found[0]?.["id"] as string;
@@ -192,9 +192,16 @@ function redeem(clientId: string, location: string | null): Promise<Json> {
 /** The aliases of the organizations an access token names. */
 const organizationsIn = (tokens: Json): string[] => Object.keys(claims(tokens["access_token"] as string)["organization"] ?? {});
 
-/** The buttons of the organization picker: the alias each one submits, with the label it shows. */
-const pickerButtons = (html: string): Json =>
-  Object.fromEntries([...html.matchAll(/<button[^>]*name="kc\.org"\s+value="([^"]*)"[^>]*>\s*<span[^>]*>([^<]*)<\/span>/g)].map(([, alias, label = ""]) => [alias, label.trim()]));
+/** The buttons of the organization picker by the alias each submits: the label as served, switched off, marked suspended. */
+function pickerButtons(html: string): Record<string, { label: string; disabled: boolean; marked: boolean }> {
+  const buttons = [...html.matchAll(/<button([^>]*)>\s*<span class="([^"]*)">([^<]*)<\/span>/g)].filter(([, tag = ""]) => tag.includes('name="kc.org"'));
+  return Object.fromEntries(
+    buttons.map(([, tag = "", spanClass = "", label = ""]) => [
+      /\svalue="([^"]*)"/.exec(tag)?.[1] ?? "",
+      { label: label.trim(), disabled: /\s(aria-)?disabled(\s|=|$)/.test(tag), marked: spanClass.split(" ").includes("pf-v5-u-danger-color-100") },
+    ]),
+  );
+}
 
 /** Signs a person in at that address: the user name and the password go to the one page that asks for both. */
 async function signIn(open: Browser, url: string, username: string, password: string): Promise<Page> {
@@ -810,6 +817,39 @@ describe("the browser login", () => {
     const switched = await open(authorizeUrl(clientId, { scope: `${SIGN_IN_SCOPE}:${first}` }));
     expect(switched.status).toBe(302);
     expect(organizationsIn(await redeem(clientId, switched.location))).toEqual([first]);
+  });
+
+  it("names the organizations in the picker, marks a suspended one and still signs in to it", async () => {
+    expect(((await api(await masterToken(), "GET", "")).json as Json)["loginTheme"]).toBe("chance");
+    const [active, suspended, unnamed] = [randomUUID(), randomUUID(), randomUUID()];
+    const username = `names-${active.slice(0, 8)}`;
+    const userId = await createUser(await masterToken(), username);
+    const tenants = await tenantsToken();
+    // The attributes as the tenants service writes them; an organization from before them has none. A suspended
+    // organization stays enabled. A tenant's name is user input, so one of them needs escaping.
+    for (const [tenantId, more] of [
+      [active, { attributes: { displayName: ["Acme & <Sons>"], status: ["active"] } }],
+      [suspended, { attributes: { displayName: ["Sleepy Ltd"], status: ["suspended"] } }],
+      [unnamed, {}],
+    ] as const) {
+      const organizationId = await createOrganization(tenants, tenantId, more);
+      expect((await api(tenants, "POST", `/organizations/${organizationId}/members`, userId)).status).toBe(201);
+    }
+    const clientId = `it-${username}`;
+    await clientLikeWeb(clientId);
+
+    const open = browser();
+    expect((await signIn(open, authorizeUrl(clientId, { scope: SIGN_IN_SCOPE }), username, PASSWORD)).status).toBe(302);
+    const picker = await open(authorizeUrl(clientId, { scope: SIGN_IN_SCOPE }));
+    expect(picker.html).toContain("Choose an organization");
+    expect(pickerButtons(picker.html)).toEqual({
+      [active]: { label: "Acme &amp; &lt;Sons&gt;", disabled: false, marked: false },
+      [suspended]: { label: "Sleepy Ltd (suspended)", disabled: false, marked: true },
+      [unnamed]: { label: unnamed, disabled: false, marked: false },
+    });
+    const picked = await open(formAction(picker.html), { "kc.org": suspended });
+    expect(picked.status).toBe(302);
+    expect(organizationsIn(await redeem(clientId, picked.location))).toEqual([suspended]);
   });
 
   it("asks a user who has a one-time code for it after the password", async () => {

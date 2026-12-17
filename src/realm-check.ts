@@ -17,6 +17,12 @@ export const RETIRED_ROLES: readonly string[] = ["tenant-admin", "trader"];
 export const API_AUDIENCE = "chance";
 
 /**
+ * The login theme in themes/. It changes one page of Keycloak's: the organization picker shows each organization's
+ * readable name and marks a suspended one, where Keycloak's own shows the tenant id and nothing else.
+ */
+export const LOGIN_THEME = "chance";
+
+/**
  * The client scope that puts the organization and the member's groups into a token, requested as
  * "chance-organization:<alias>". The built-in "organization" scope cannot get the group mapper through the realm file
  * (an import creates a scope by name, and the built-in one exists already), so this scope holds both mappers and the
@@ -1051,6 +1057,9 @@ export function checkRealm(realm: Realm): string[] {
   if (realm["realm"] !== "chance") problems.push('the realm must be called "chance"');
   if (realm["enabled"] !== true) problems.push("the realm must be enabled");
   if (realm["organizationsEnabled"] !== true) problems.push("organizations must be on (the tenant is an organization, ADR-033)");
+  if (realm["loginTheme"] !== LOGIN_THEME) {
+    problems.push(`loginTheme must be "${LOGIN_THEME}" (its organization picker shows readable names and marks a suspended organization; has: ${shown(realm["loginTheme"])})`);
+  }
   if (realm["sslRequired"] !== "external" && realm["sslRequired"] !== "all") problems.push("sslRequired must be external or all");
   if (realm["bruteForceProtected"] !== true) problems.push("brute-force protection must be on");
   const policy = realm["passwordPolicy"];

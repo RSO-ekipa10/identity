@@ -1,6 +1,7 @@
 {
   "realm": "chance",
   "displayName": "Chance",
+  "loginTheme": "chance",
   "enabled": true,
   "organizationsEnabled": true,
   "sslRequired": "external",

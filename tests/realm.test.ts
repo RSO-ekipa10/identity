@@ -12,6 +12,7 @@ import {
   GOOGLE_SETTINGS,
   GOOGLE_USERNAME_TEMPLATE,
   KNOWN_USER_ROLE,
+  LOGIN_THEME,
   MAX_DESCRIPTION,
   MAX_LIFESPANS,
   PLATFORM_ADMIN,
@@ -93,6 +94,8 @@ describe("the checks catch a weakened realm", () => {
   const tenantsAccount = (r: Json): Json => r["users"].find((u: Json) => u["serviceAccountClientId"] === "tenants");
   const cases: Weakening[] = [
     ["organizations off", (r) => (r["organizationsEnabled"] = false), /organizations must be on/],
+    ["Keycloak's own login pages, by naming no theme", (r) => delete r["loginTheme"], /^loginTheme must be "chance" \(its organization picker shows readable names .*; has: none\)$/],
+    ["another login theme", (r) => (r["loginTheme"] = "keycloak.v2"), /^loginTheme must be "chance" \(.*; has: keycloak\.v2\)$/],
     ["TLS not required", (r) => (r["sslRequired"] = "none"), /sslRequired/],
     ["no brute-force protection", (r) => (r["bruteForceProtected"] = false), /brute-force/],
     ["short passwords", (r) => (r["passwordPolicy"] = "length(8)"), /12 characters/],
@@ -1149,6 +1152,35 @@ describe("the image", () => {
     for (const base of bases) expect(base).toMatch(/^quay\.io\/keycloak\/keycloak:\d+\.\d+\.\d+@sha256:[0-9a-f]{64}$/);
     expect(dockerfile).toContain("realm/chance-realm.json /opt/keycloak/data/import/");
     expect(dockerfile).toMatch(/CMD \["start", "--optimized", "--import-realm"\]/);
+  });
+
+  it("holds the login theme the realm names, whose only page is the organization picker", () => {
+    const login = `themes/${LOGIN_THEME}/login`;
+    expect(realm()["loginTheme"]).toBe(LOGIN_THEME);
+    expect(read("Dockerfile")).toMatch(/^COPY --chown=1000:0 themes\/ \/opt\/keycloak\/themes\/$/m);
+    expect(read(".dockerignore")).toMatch(/^!themes\/$/m);
+    const properties = read(`${login}/theme.properties`);
+    expect(properties).toMatch(/^parent=keycloak\.v2$/m);
+
+    const picker = read(`${login}/select-organization.ftl`);
+    // Keycloak's organization step reads the button's name and value back.
+    expect(picker).toContain('name="kc.org" value="${organization.alias!}"');
+    // The two attributes the tenants service writes; without them the tenant id shows.
+    expect(picker).toContain("(organization.attributes.displayName)![]");
+    expect(picker).toContain('((organization.attributes.status)![])?seq_contains("suspended")');
+    expect(picker).toContain("<#else>${organization.name!}</#if>");
+    // An unset property renders as nothing and would leave a suspended organization looking like the others.
+    expect(picker).toContain("${properties.kcOrganizationSuspendedClass!}");
+    expect(properties).toMatch(/^kcOrganizationSuspendedClass=\S+$/m);
+    // Tenant names are user input.
+    expect(picker).not.toContain("no_esc");
+    // A suspended organization is marked, never switched off (ADR-066).
+    expect(picker).not.toMatch(/\bdisabled\b|aria-disabled|DisabledClass/);
+    const messages = read(`${login}/messages/messages_en.properties`);
+    for (const key of ["organizationSelectTitle", "organizationSuspended"]) {
+      expect(picker, key).toContain(`msg("${key}")`);
+      expect(messages, key).toMatch(new RegExp(`^${key}=\\S`, "m"));
+    }
   });
 
   it("runs on a read-only file system with a tmp folder of its own, under compose and in the chart", () => {
