@@ -544,12 +544,26 @@ describe("the image", () => {
       ["no Google client id", { GOOGLE_CLIENT_ID: "" }, /^identity: missing settings: GOOGLE_CLIENT_ID$/m],
       ["no Google client secret", { GOOGLE_CLIENT_SECRET: undefined }, /^identity: missing settings: GOOGLE_CLIENT_SECRET$/m],
       ["neither half of the Google client", { GOOGLE_CLIENT_ID: undefined, GOOGLE_CLIENT_SECRET: "" }, /^identity: missing settings: GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET$/m],
+      // What the prod chart renders when the pipeline did not fill in the public host.
+      ["an empty public address (KC_HOSTNAME)", { KC_HOSTNAME: "" }, /^identity: missing settings: KC_HOSTNAME$/m],
+      ["an empty web address (CHANCE_WEB_URL)", { CHANCE_WEB_URL: "" }, /^identity: missing settings: CHANCE_WEB_URL$/m],
+      ["both public addresses empty", { KC_HOSTNAME: "", CHANCE_WEB_URL: "" }, /^identity: missing settings: KC_HOSTNAME CHANCE_WEB_URL$/m],
     ])("refuses %s", (_name, change, message) => {
       const result = start({ ...relay(), ...change });
       expect(result.status).toBe(64);
       expect(result.stderr).toMatch(message);
       expect(result.stdout).toBe("");
     });
+  });
+
+  it("gets its public addresses from the pipeline: empty in the prod values, built from the public host by the workflow", () => {
+    const prod = read("helm/values-prod.yaml");
+    const workflow = read(".github/workflows/ci-cd.yml");
+    expect(workflow).toMatch(/^ {6}public-host: \$\{\{ vars\.PUBLIC_HOST \}\}$/m);
+    for (const key of ["KC_HOSTNAME", "CHANCE_WEB_URL"]) {
+      expect(prod, key).toMatch(new RegExp(`^ {2}${key}: ""$`, "m"));
+      expect(workflow, key).toMatch(new RegExp(`^ {8}env\\.${key}=https://\\{host\\}$`, "m"));
+    }
   });
 
   it("serves Prometheus metrics on the management port only: built in, annotated, admitted for monitoring, not in the Service", () => {

@@ -228,6 +228,10 @@ $kcadm get identity-provider/instances/google -r chance "${cfg[@]}"   # the secr
 - One replica only (local cache). A second one needs the distributed cache and a load-balancer-friendly setup.
 - The Google client is made at deploy, and both of its settings are required: until `GOOGLE_CLIENT_ID` is in
   `values-prod.yaml` and `GOOGLE_CLIENT_SECRET` in `IDENTITY_ENV`, Keycloak does not start (exit 64).
+- `KC_HOSTNAME` and `CHANCE_WEB_URL` are empty in `values-prod.yaml` on purpose. Both are `https://<public host>`
+  (`KC_HOSTNAME` is the issuer without `/realms/chance`), and the pipeline fills them from the organization variable
+  `PUBLIC_HOST` (`host-values` in `ci-cd.yml`). A release without them does not start (`identity: missing settings:
+  KC_HOSTNAME CHANCE_WEB_URL`, exit 64) instead of issuing tokens and redirects for localhost.
 - A Google login whose address or user name an account holds already goes through Keycloak's built-in first-login
   flow: it links Google to that account after a mailed link or the account's password, and its review page lets the
   person edit the profile on the way.
@@ -235,8 +239,11 @@ $kcadm get identity-provider/instances/google -r chance "${cfg[@]}"   # the secr
 ## Delivery
 
 The organization's shared workflow runs the checks on every pull request and, on `main`, builds the image once and
-pushes it to Docker Hub; see [`.github/workflows/ci-cd.yml`](.github/workflows/ci-cd.yml). The Helm deploy with its
-smoke test (Keycloak ready, the realm imported) and the rollback on failure is switched off for now (`deploy: false`).
+pushes it to Docker Hub; see [`.github/workflows/ci-cd.yml`](.github/workflows/ci-cd.yml). The caller passes the
+organization variable `PUBLIC_HOST` and the two chart values built from it (`host-values`); the prod chart checks of
+a pull request use them too, with the stand-in host `public-host.invalid` where the variable is not visible. The Helm
+deploy with its smoke test (Keycloak ready, the realm imported) and the rollback on failure is switched off for now
+(`deploy: false`).
 
 ## Implementation notes
 
