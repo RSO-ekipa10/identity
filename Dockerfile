@@ -4,11 +4,14 @@
 
 # --- build: bake in the build-time options -----------------------------------------------------------------
 FROM quay.io/keycloak/keycloak:26.8.2@sha256:3879c623248408de29a5303178b5816c77e8dfef3890c361f8c0bbeaa979ba3b AS build
+# update-email is on by default in this version and named anyway, so the image keeps it whatever a later default is:
+# the realm's required action UPDATE_EMAIL, which makes a user's address read-only on the profile forms, needs it.
 ENV KC_DB=postgres \
     KC_HEALTH_ENABLED=true \
     KC_METRICS_ENABLED=true \
     KC_HTTP_METRICS_HISTOGRAMS_ENABLED=true \
-    KC_CACHE=local
+    KC_CACHE=local \
+    KC_FEATURES=update-email
 RUN /opt/keycloak/bin/kc.sh build
 
 # --- runtime -----------------------------------------------------------------------------------------------

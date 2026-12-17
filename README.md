@@ -35,7 +35,10 @@ get service tokens of their own without admin rights, which the other services a
 | Client `tenants-markets` | Confidential service account like `payments`, used by the tenants service only for its calls to the admission endpoint of markets: audience `chance`, no Admin REST API access. The client `tenants` holds the admin roles and carries no audience mapper, so no service accepts its token |
 | Token mappers | `web`, `payments`, `market-maker`, `markets` and `tenants-markets` hold exactly one protocol mapper, the audience mapper for `chance` (access token, no client audience); `tenants` holds none; the scope `chance-organization` holds exactly the two organization mappers. A hardcoded role or claim mapper could write `platform-admin` or an organization into a token, so the realm check refuses every other mapper, and any audience mapper on a client whose service account holds admin roles |
 | First platform admin | The user `PLATFORM_ADMIN_USERNAME` with the address `PLATFORM_ADMIN_EMAIL`, imported as verified, the name `Platform Admin` and a temporary password. Its first login asks for a new password and nothing else: no address, no name, no mail, so it works before any mail relay does. The realm check refuses a missing or literal address, an unverified one, an empty name and any further required action |
-| Sign-up and e-mail verification | Anyone may register on Keycloak's page (`registrationAllowed`); a client opens the form directly with `prompt=create`. `verifyEmail` is on: the form asks for no password, Keycloak mails the new address a link and asks for the password once the link was followed, and the token's `email_verified` is `true` only from then on. The tenants service lets only a verified address create an organization. The mail server is the realm's `smtpServer`; its host, port, sender, encryption and login are `${SMTP_...}` placeholders, and the realm check refuses a literal one and any further key |
+| Sign-up | Anyone may register (`registrationAllowed`); a client opens the form directly with `prompt=create`. The form belongs to the realm's own flow `chance registration` (`registrationFlow`) and asks for the profile and **no password**: with `verifyEmail` on, the flow's password step only gives the new account the required action `UPDATE_PASSWORD`, which runs after `VERIFY_EMAIL`. Whoever follows the mailed link chooses the password, in any browser, and the session that signed up ends without one. The realm check refuses Keycloak's built-in flow (the file cannot state its steps), a step beside the form, a missing or disabled password step and its option `always_set_password_on_register_form`: a password typed into the form by whoever signed up would still open the account after the owner of the address followed the link |
+| E-mail verification | `verifyEmail` is on: Keycloak mails a new address a link, and the token's `email_verified` is `true` only once the link was followed. The tenants service lets only a verified address create an organization. The mail server is the realm's `smtpServer`; its host, port, sender, encryption and login are `${SMTP_...}` placeholders, and the realm check refuses a literal one and any further key. The mail's text is the realm's own (`localizationTexts.en`): it says that the link also sets the password and tells a person who never signed up to leave it alone; the realm check wants the link and that sentence in the plain and in the HTML part |
+| Required actions | Listed in full, because a file that lists any replaces Keycloak's defaults. `VERIFY_EMAIL` (priority 50) runs before `UPDATE_PASSWORD` (57). `UPDATE_EMAIL` is **on**, where Keycloak adds it switched off: the profile forms and the account console then show a user's address read-only, and it changes only through a mail to the new address. The image names the feature behind it (`KC_FEATURES=update-email`). `TERMS_AND_CONDITIONS` and `delete_account` stay off |
+| Lifetimes | A login page works for 15 minutes (`accessCodeLifespanLogin` 900, Keycloak's default is 30), the page of a required action for 5 (`accessCodeLifespanUserAction` 300) and a link mailed at a user's request for 5 (`actionTokenGeneratedByUserLifespan` 300). The realm check refuses longer ones |
 | Password reset | `resetPasswordAllowed` is on: *Forgot Password?* on the login page starts Keycloak's built-in flow `reset credentials`, which mails the account's address a link through the same `smtpServer`; the password chosen there replaces the old one. The realm check requires the reset while sign-up is open and refuses any other reset flow, bound to the realm or defined in the file under Keycloak's name |
 | Google login | The identity provider `google` (Keycloak's own Google provider) puts a *Google* link on the login page next to the password form. Its client is `${GOOGLE_CLIENT_ID}` with `${GOOGLE_CLIENT_SECRET}`, its scopes are `openid email profile`, and `trustEmail` is on, so an address Google has verified counts as verified here. The profile is taken from Google at the first login only (`syncMode` `IMPORT`), and Google's tokens are not kept. A Google user's first login runs Keycloak's built-in flow `first broker login`. The realm check allows no second provider, no further config key, no flow of the file under that flow's name and no `idp-auto-link` step in any flow |
 | Security | TLS required for external requests, brute-force protection, passwords of at least 12 characters, access tokens valid for 5 minutes, refresh tokens used once |
@@ -147,17 +150,20 @@ npm run test:integration         # builds the image and checks the realm on a re
 ```
 
 The unit tests change the realm file one setting at a time and expect the realm check to name the problem (a
-weakened client, a secret written into the file, the password reset off, a second identity provider, a flow that links
-accounts silently, ...), and they run `docker-entrypoint.sh` with the settings it must refuse: a missing one, mail
-settings that would fail at the first mail, a platform admin's address that is none, a missing Google client.
+weakened client, a secret written into the file, a password on the sign-up form, `UPDATE_EMAIL` off, a longer
+lifetime, a verification mail without its warning, the password reset off, a second identity provider, a flow that
+links accounts silently, ...), and they run `docker-entrypoint.sh` with the settings it must refuse: a missing one,
+mail settings that would fail at the first mail, a platform admin's address that is none, a missing Google client.
 
 The integration tests start `compose.yaml` and check what the services rely on: the issuer and its signing keys,
 health and metrics on the management port only, the filled-in placeholders, what the `tenants` service account may
 and may not do (organizations, members and their role groups, nothing else) and that its token lacks the audience
-`chance`, that a person who signs up through Keycloak's form gets the verification mail (read back from Mailpit) and
-has neither a verified address nor a password until its link, that the tokens of `payments`, `markets`,
-`market-maker` and `tenants-markets` carry the audience but no right, and that a member's access token holds the
-requested organization with the member's group there, while the role in another organization stays out of it.
+`chance`, that the tokens of `payments`, `markets`, `market-maker` and `tenants-markets` carry the audience but no
+right, and that a member's access token holds the requested organization with the member's group there, while the
+role in another organization stays out of it. They also sign a person up through Keycloak's form: the account has
+neither a verified address nor a password, the verification mail (read back from Mailpit) carries the realm's text,
+and its link, opened in a second browser, has that browser choose the password while the one that signed up is left
+with an error page.
 
 ## Metrics
 
@@ -204,6 +210,16 @@ $kcadm get realms/chance "${cfg[@]}" --fields 'verifyEmail,smtpServer(*)'   # pl
 **The platform admin's address.** Console: *Users*, the platform admin: its address, *Email verified* on, a first and
 a last name.
 
+**Sign-up, required actions and lifetimes.** Console: *Authentication → Flows → registration → Duplicate* as
+`chance registration`, then *Bind flow → Registration flow* (the copy keeps Keycloak's steps, the password step
+without its option); *Authentication → Required actions*: *Update Email* on; *Realm settings → Localization → Realm
+overrides*: the two `emailVerification...` texts of the realm file for `en`. The lifetimes:
+
+```bash
+$kcadm update realms/chance "${cfg[@]}" -s accessCodeLifespanLogin=900 -s accessCodeLifespanUserAction=300 \
+  -s actionTokenGeneratedByUserLifespan=300
+```
+
 **Password reset and Google login.** Console: *Realm settings → Login → Forgot password*; *Identity providers →
 Google* with the client id and secret, the scopes `openid email profile`, *Trust Email* on, *Store tokens* off and
 the sync mode *Import*. The provider needs the Google client first ("Setting up the Google client").
@@ -223,8 +239,6 @@ $kcadm get identity-provider/instances/google -r chance "${cfg[@]}"   # the secr
   admin roles excepted). The tenants service sets no realm role at all, it only moves members between the groups of
   an organization, and it is the only holder of that secret; fine-grained admin permissions (version 2) could take the
   realm roles out of its reach.
-- The verification mail has Keycloak's default wording: it does not tell a person who never signed up to leave the
-  link alone.
 - One replica only (local cache). A second one needs the distributed cache and a load-balancer-friendly setup.
 - The Google client is made at deploy, and both of its settings are required: until `GOOGLE_CLIENT_ID` is in
   `values-prod.yaml` and `GOOGLE_CLIENT_SECRET` in `IDENTITY_ENV`, Keycloak does not start (exit 64).
@@ -254,6 +268,15 @@ deploy with its smoke test (Keycloak ready, the realm imported) and the rollback
   the realm check requires the first and rejects the second.
 - `smtpServer` is a map of strings in Keycloak, so the port and the three switches are placeholders like the rest; a
   key the realm check does not list (`debug`, `authTokenClientSecret`, `replyTo`, ...) fails the check.
+- The sign-up flow: Keycloak's password step (`registration-password-action`, *Password Validation* in the console)
+  leaves the password off the form when the realm has `verifyEmail` on and the step's option
+  `always_set_password_on_register_form` is not `true`; it then stores no credential and adds `UPDATE_PASSWORD`.
+  Keycloak's built-in `registration` flow has the same steps, but the realm check can only read a flow the file
+  defines. An import creates the file's flows, then every built-in flow the file lacks, and binds `registrationFlow`
+  by its alias, so the file defines this flow and no other.
+- `localizationTexts` are message patterns: in the verification mail `{0}` is the link, `{2}` the realm's name and
+  `{3}` the link's lifetime in words, and an apostrophe would start a quotation, so the texts hold none. They apply
+  while `internationalizationEnabled` is off.
 - Every secret is a required setting: a new one stops Keycloak at start (exit 64) until the Secret `identity-env`
   holds it, so it goes into the organization secret `IDENTITY_ENV` before the deploy that brings it. That is every
   client secret, `SMTP_USER` and `SMTP_PASSWORD`, `GOOGLE_CLIENT_SECRET` and the platform admin's address

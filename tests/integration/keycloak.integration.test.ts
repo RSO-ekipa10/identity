@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { DockerComposeEnvironment, Wait } from "testcontainers";
 import type { StartedDockerComposeEnvironment } from "testcontainers";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { VERIFICATION_MAIL_WARNING } from "../../src/realm-check.js";
 
 // Starts compose.yaml (the image built from the Dockerfile, with its database and the mail catcher) and checks what
 // the services rely on.
@@ -99,8 +100,42 @@ async function mailsTo(address: string): Promise<Json[]> {
   return [];
 }
 
-/** Keycloak's sign-up page as the web app opens it (prompt=create), with the cookies that tie the form to it. */
-async function signUpForm(): Promise<{ status: number; html: string; cookies: string }> {
+type Page = { status: number; location: string | null; html: string };
+type Browser = (url: string, form?: Record<string, string>) => Promise<Page>;
+
+/** One person's browser: it keeps Keycloak's cookies and stops at every redirect, so a test sees where each one leads. */
+function browser(): Browser {
+  const jar = new Map<string, string>();
+  return async (url, form) => {
+    const response = await fetch(url, {
+      method: form ? "POST" : "GET",
+      redirect: "manual",
+      headers: {
+        cookie: [...jar].map(([name, value]) => `${name}=${value}`).join("; "),
+        ...(form ? { "content-type": "application/x-www-form-urlencoded" } : {}),
+      },
+      ...(form ? { body: new URLSearchParams(form) } : {}),
+    });
+    for (const cookie of response.headers.getSetCookie()) {
+      const [pair = ""] = cookie.split(";");
+      const [name = "", ...value] = pair.split("=");
+      // Keycloak takes a cookie back by setting it empty.
+      if (value.join("=") === "") jar.delete(name);
+      else jar.set(name, value.join("="));
+    }
+    return { status: response.status, location: response.headers.get("location"), html: await response.text() };
+  };
+}
+
+/** Where the form of a Keycloak page posts to. */
+function formAction(html: string): string {
+  const action = /<form[^>]*\saction="([^"]+)"/.exec(html)?.[1];
+  if (action === undefined) throw new Error(`no form on the page: ${html.slice(0, 300)}`);
+  return action.replaceAll("&amp;", "&");
+}
+
+/** Keycloak's sign-up page as the web app opens it (prompt=create). */
+function signUpPage(open: Browser): Promise<Page> {
   const query = new URLSearchParams({
     client_id: "web",
     response_type: "code",
@@ -110,9 +145,28 @@ async function signUpForm(): Promise<{ status: number; html: string; cookies: st
     code_challenge_method: "S256",
     prompt: "create",
   });
-  const page = await fetch(`${BASE}/realms/chance/protocol/openid-connect/auth?${query.toString()}`);
-  const cookies = page.headers.getSetCookie().map((cookie) => cookie.split(";")[0]);
-  return { status: page.status, html: await page.text(), cookies: cookies.join("; ") };
+  return open(`${BASE}/realms/chance/protocol/openid-connect/auth?${query.toString()}`);
+}
+
+/**
+ * Signs a person up through that page and returns the page that waits for the mailed link, with its address. Keycloak
+ * sends the mail when it shows that page, so the redirect after the form is part of the sign-up.
+ */
+async function signUp(open: Browser, name: string): Promise<Page & { url: string }> {
+  const form = await signUpPage(open);
+  const sent = await open(formAction(form.html), { username: name, email: `${name}@example.com`, firstName: "Dana", lastName: "Zupan" });
+  expect(sent.status).toBe(302);
+  const url = sent.location ?? "";
+  return { ...(await open(url)), url };
+}
+
+/** The link of the newest mail to an address, as the plain part prints it. */
+async function mailedLink(address: string): Promise<{ link: string; text: string; html: string }> {
+  const [mail] = await mailsTo(address);
+  expect(mail, `no mail to ${address}`).toBeDefined();
+  const message = (await (await fetch(`${MAILPIT}/message/${mail?.["ID"]}`)).json()) as Json;
+  const link = /http\S+\/login-actions\/action-token\?\S+/.exec(message["Text"] as string)?.[0] ?? "";
+  return { link, text: message["Text"] as string, html: message["HTML"] as string };
 }
 
 beforeAll(async () => {
@@ -202,43 +256,111 @@ describe("e-mail verification", () => {
     const [mail] = await mailsTo(address);
     expect(mail, "no mail arrived").toBeDefined();
     expect(mail?.["From"]).toMatchObject({ Name: "Chance", Address: "no-reply@chance.localhost" });
-    const message = (await (await fetch(`${MAILPIT}/message/${mail?.["ID"]}`)).json()) as Json;
-    expect(message["Text"]).toContain(`${BASE}/realms/chance/login-actions/action-token?key=`);
+    const { link, text, html } = await mailedLink(address);
+    expect(link).toContain(`${BASE}/realms/chance/login-actions/action-token?key=`);
+    // The realm's own text, in both parts of the mail.
+    for (const part of [text, html]) expect(part).toContain(`${VERIFICATION_MAIL_WARNING}: without the link nobody can use the account.`);
+    expect(html).toContain(`<a href="${link}"`);
 
     // The mail alone proves nothing: the address counts only once the link is followed.
     expect(((await api(admin, "GET", `/users/${userId}`)).json as Json)["emailVerified"]).toBe(false);
   });
+});
 
-  it("opens the sign-up form for the web app, without a password field while the address is unproven", async () => {
-    const { status, html } = await signUpForm();
+describe("sign-up", () => {
+  const account = async (name: string): Promise<Json> => {
+    const admin = await masterToken();
+    const [user] = (await api(admin, "GET", `/users?username=${name}&exact=true`)).json as Json[];
+    const credentials = (await api(admin, "GET", `/users/${user?.["id"]}/credentials`)).json as Json[];
+    return { ...user, credentials: credentials.map((credential) => credential["type"] as string) };
+  };
+
+  it("runs the realm's own flow, proves the address before the password and keeps pages and links short-lived", async () => {
+    const admin = await masterToken();
+    const realm = (await api(admin, "GET", "")).json as Json;
+    expect(realm).toMatchObject({
+      registrationFlow: "chance registration",
+      accessCodeLifespanLogin: 900,
+      accessCodeLifespanUserAction: 300,
+      actionTokenGeneratedByUserLifespan: 300,
+    });
+    const steps = (await api(admin, "GET", `/authentication/flows/${encodeURIComponent("chance registration")}/executions`)).json as Json[];
+    expect(steps.map((step) => [step["level"], step["providerId"], step["requirement"]])).toEqual([
+      [0, "registration-page-form", "REQUIRED"],
+      [1, "registration-user-creation", "REQUIRED"],
+      [1, "registration-password-action", "REQUIRED"],
+      [1, "registration-recaptcha-action", "DISABLED"],
+      [1, "registration-terms-and-conditions", "DISABLED"],
+    ]);
+    // No config on the password step: the option that asks for the password on the form lives in one.
+    expect(steps.find((step) => step["providerId"] === "registration-password-action")?.["authenticationConfig"]).toBeUndefined();
+
+    const actions = (await api(admin, "GET", "/authentication/required-actions")).json as Json[];
+    const action = (alias: string) => actions.find((candidate) => candidate["alias"] === alias);
+    for (const alias of ["VERIFY_EMAIL", "UPDATE_PASSWORD", "UPDATE_EMAIL", "UPDATE_PROFILE", "VERIFY_PROFILE", "CONFIGURE_TOTP"]) {
+      expect(action(alias)?.["enabled"], alias).toBe(true);
+    }
+    expect(action("VERIFY_EMAIL")?.["priority"]).toBeLessThan(action("UPDATE_PASSWORD")?.["priority"]);
+    // The image has the feature the UPDATE_EMAIL action needs.
+    const server = (await api(admin, "GET", `${BASE}/admin/serverinfo`)).json as Json;
+    expect((server["features"] as Json[]).find((feature) => feature["name"] === "UPDATE_EMAIL")?.["enabled"]).toBe(true);
+  });
+
+  it("opens the form for the web app, without a password field", async () => {
+    const { status, html } = await signUpPage(browser());
     expect(status).toBe(200);
+    expect(html).toMatch(/id="kc-register-form"/);
     expect(html).toMatch(/id="email"/);
-    // With verifyEmail on, Keycloak asks for the password after the mailed link, not on this form.
     expect(html).not.toMatch(/id="password"/);
   });
 
-  it("signs a person up through that form: the mail goes out, and the account has no password until its link", async () => {
-    const { html, cookies } = await signUpForm();
-    const action = /id="kc-register-form"[^>]*\saction="([^"]+)"/.exec(html)?.[1]?.replaceAll("&amp;", "&") ?? "";
+  it("creates the account without a password and mails its address the link", async () => {
     const name = `dana-${randomUUID().slice(0, 8)}`;
-    const sent = await fetch(action, {
-      method: "POST",
-      redirect: "manual",
-      headers: { cookie: cookies, "content-type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({ username: name, email: `${name}@example.com`, firstName: "Dana", lastName: "Zupan" }),
-    });
-    expect(sent.status).toBe(302);
-    // Keycloak sends the mail when it shows the page that asks for the link, so the browser's next step is part of it.
-    const session = [cookies, ...sent.headers.getSetCookie().map((cookie) => cookie.split(";")[0])].join("; ");
-    const waiting = await fetch(sent.headers.get("location") ?? "", { headers: { cookie: session } });
-    expect(await waiting.text()).toMatch(/verify your email/i);
+    const waiting = await signUp(browser(), name);
+    expect(waiting.html).toMatch(/verify your email/i);
 
-    const admin = await masterToken();
-    const [user] = (await api(admin, "GET", `/users?username=${name}&exact=true`)).json as Json[];
-    expect(user).toMatchObject({ username: name, email: `${name}@example.com`, emailVerified: false, enabled: true });
-    expect(user?.["requiredActions"]).toContain("UPDATE_PASSWORD");
-    expect((await api(admin, "GET", `/users/${user?.["id"]}/credentials`)).json).toEqual([]);
+    expect(await account(name)).toMatchObject({
+      username: name,
+      email: `${name}@example.com`,
+      emailVerified: false,
+      enabled: true,
+      requiredActions: ["VERIFY_EMAIL", "UPDATE_PASSWORD"],
+      credentials: [],
+    });
     expect(await mailsTo(`${name}@example.com`)).toHaveLength(1);
+  });
+
+  it("lets whoever follows the mailed link choose the password, and ends the session that signed up", async () => {
+    // Somebody signs up with an address that is another person's.
+    const name = `owner-${randomUUID().slice(0, 8)}`;
+    const stranger = browser();
+    const waiting = await signUp(stranger, name);
+    const { link, text } = await mailedLink(`${name}@example.com`);
+    expect(text).toContain("The link works for 5 minutes.");
+
+    // The owner opens the link in a browser of their own: Keycloak asks before it goes on, then for the password.
+    const owner = browser();
+    const asked = await owner(link);
+    expect(asked.status).toBe(200);
+    expect(asked.html).not.toMatch(/id="password-new"/);
+    expect((await account(name))["emailVerified"]).toBe(false);
+    const proceed = [...asked.html.matchAll(/href="([^"]+)"/g)].map(([, href = ""]) => href.replaceAll("&amp;", "&")).find((href) => href.includes("/login-actions/action-token?"));
+    const confirmed = await owner(proceed ?? "");
+    expect(confirmed.status).toBe(302);
+    expect(confirmed.location).toContain("execution=UPDATE_PASSWORD");
+    expect(await account(name)).toMatchObject({ emailVerified: true, requiredActions: ["UPDATE_PASSWORD"], credentials: [] });
+
+    const passwordPage = await owner(confirmed.location ?? "");
+    expect(passwordPage.html).toMatch(/id="password-new"/);
+    const chosen = await owner(formAction(passwordPage.html), { "password-new": "Owner-chosen-1234", "password-confirm": "Owner-chosen-1234" });
+    expect(chosen.status).toBe(200);
+    expect(await account(name)).toMatchObject({ emailVerified: true, requiredActions: [], credentials: ["password"] });
+
+    // The browser that signed up waited on the page that asks for the link: it gets neither a password page nor a code.
+    const late = await stranger(waiting.url);
+    expect(late.status).toBe(400);
+    expect(late.location).toBeNull();
+    expect(late.html).not.toMatch(/id="password-new"/);
   });
 });
 

@@ -87,6 +87,45 @@ export const FIRST_BROKER_LOGIN_FLOW = "first broker login";
 /** The step that links a provider's login to an existing account without asking anybody. */
 const AUTO_LINK_STEP = "idp-auto-link";
 
+/**
+ * Sign-up runs the realm's own flow, so the file states every step of it. With verifyEmail on, Keycloak's password
+ * step keeps the password off the form, stores none and gives the new account the required action UPDATE_PASSWORD,
+ * which runs after the mailed link: whoever proves the address chooses the password. A password typed into the form
+ * would belong to whoever signed up, and would still open the account after the address's owner followed the link.
+ */
+export const REGISTRATION_FLOW = "chance registration";
+const BUILT_IN_REGISTRATION_FLOW = "registration";
+const REGISTRATION_FORM = "registration-page-form";
+const PASSWORD_STEP = "registration-password-action";
+/** The password step's option that puts the password back on the form. */
+export const ALWAYS_SET_PASSWORD = "always_set_password_on_register_form";
+
+/**
+ * The required actions the realm relies on, each with what it is for. A file that lists any action replaces Keycloak's
+ * defaults, so the file lists them all.
+ */
+export const REQUIRED_ACTIONS: Readonly<Record<string, string>> = {
+  VERIFY_EMAIL: "a new account proves its address by the mailed link",
+  UPDATE_PASSWORD: "a new account chooses its password after that link, the platform admin at its first login",
+  UPDATE_EMAIL: "Keycloak adds it switched off, and only while it is on do the profile forms and the account console show the address read-only",
+  UPDATE_PROFILE: "an admin asks a user for a complete profile with it",
+  VERIFY_PROFILE: "a profile that lacks a required field is completed at the next login",
+};
+
+/**
+ * The longest lifetimes, in seconds: of a login page (Keycloak's default is 1800), of a required action's page such as
+ * the new password after the mailed link, and of a link that a user's own request mails (verification, reset).
+ */
+export const MAX_LIFESPANS: Readonly<Record<string, number>> = {
+  accessCodeLifespanLogin: 900,
+  accessCodeLifespanUserAction: 300,
+  actionTokenGeneratedByUserLifespan: 300,
+};
+
+/** What the verification mail tells a person who never signed up, in its plain and its HTML part. */
+export const VERIFICATION_MAIL_WARNING = "If you did not create this account, do not click the link and ignore this mail";
+const VERIFICATION_MAIL_KEYS = ["emailVerificationBody", "emailVerificationBodyHtml"];
+
 /** Settings the realm file reads from the environment; docker-entrypoint.sh refuses to start without them. */
 export const REALM_PLACEHOLDERS = [
   "CHANCE_WEB_URL",
@@ -127,6 +166,18 @@ const shown = (value: unknown): string => (typeof value === "string" ? value : v
 
 /** The authentication flows the file defines; Keycloak adds its built-in ones at import. */
 const flowsIn = (realm: Realm): Record<string, unknown>[] => list(realm["authenticationFlows"]).filter(isRecord);
+
+const flowNamed = (realm: Realm, alias: unknown): Record<string, unknown> | undefined =>
+  typeof alias === "string" ? flowsIn(realm).find((flow) => flow["alias"] === alias) : undefined;
+
+/** A flow's own steps, a subflow counting as one. */
+const stepsIn = (flow: Record<string, unknown> | undefined): Record<string, unknown>[] => list(flow?.["authenticationExecutions"]).filter(isRecord);
+
+/** The realm's own texts for the English pages and mails; a key that is missing keeps Keycloak's text. */
+function englishTexts(realm: Realm): Record<string, unknown> {
+  const texts = isRecord(realm["localizationTexts"]) ? realm["localizationTexts"]["en"] : undefined;
+  return isRecord(texts) ? texts : {};
+}
 
 function client(realm: Realm, clientId: string): Record<string, unknown> | undefined {
   return list(realm["clients"]).filter(isRecord).find((candidate) => candidate["clientId"] === clientId);
@@ -433,6 +484,101 @@ function checkEmailVerification(realm: Realm, problems: string[]): void {
 }
 
 /**
+ * The sign-up flow is the realm's own and holds one step, the form; the form holds the password step once, required
+ * (without it a new account would get neither a password nor the action that asks for one), and nothing switches that
+ * step back to a password on the form.
+ */
+function checkRegistrationSetsPasswordAfterVerification(realm: Realm, problems: string[]): void {
+  // Nobody signs up: there is no form whose password could come too early.
+  if (realm["registrationAllowed"] !== true) return;
+  const bound = realm["registrationFlow"];
+  if (bound !== REGISTRATION_FLOW) {
+    const builtIn = bound === undefined || bound === BUILT_IN_REGISTRATION_FLOW;
+    problems.push(`registrationFlow must be "${REGISTRATION_FLOW}" (${builtIn ? `the file cannot state the steps of Keycloak's "${BUILT_IN_REGISTRATION_FLOW}"; ` : ""}has: ${shown(bound)})`);
+  }
+  const where = `registration flow "${REGISTRATION_FLOW}"`;
+  const top = flowNamed(realm, REGISTRATION_FLOW);
+  if (!top) {
+    problems.push(`${where}: must be defined in the file`);
+    return;
+  }
+  const [formStep, ...beside] = stepsIn(top);
+  if (!formStep || beside.length > 0 || formStep["authenticator"] !== REGISTRATION_FORM || formStep["authenticatorFlow"] !== true || formStep["requirement"] !== "REQUIRED") {
+    problems.push(`${where}: its only step must be the sign-up form (${REGISTRATION_FORM}, REQUIRED); a step beside it could create an account past the form`);
+    return;
+  }
+  const form = flowNamed(realm, formStep["flowAlias"]);
+  if (form?.["providerId"] !== "form-flow") {
+    problems.push(`${where}: the sign-up form ${shown(formStep["flowAlias"])} must be a flow of the file with providerId form-flow`);
+    return;
+  }
+  const passwordSteps = stepsIn(form).filter((step) => step["authenticator"] === PASSWORD_STEP);
+  const [passwordStep] = passwordSteps;
+  if (!passwordStep || passwordSteps.length > 1 || passwordStep["requirement"] !== "REQUIRED") {
+    problems.push(`${where}: the sign-up form must hold the step ${PASSWORD_STEP} once, REQUIRED (with verifyEmail on it gives the new account UPDATE_PASSWORD, so the password follows the mailed link)`);
+    return;
+  }
+  const configAlias = passwordStep["authenticatorConfig"];
+  const config = configAlias === undefined ? undefined : list(realm["authenticatorConfig"]).filter(isRecord).find((candidate) => candidate["alias"] === configAlias);
+  const options = isRecord(config?.["config"]) ? config["config"] : {};
+  if (String(options[ALWAYS_SET_PASSWORD]).toLowerCase() === "true") {
+    problems.push(`${where}: the step ${PASSWORD_STEP} must not set ${ALWAYS_SET_PASSWORD} (a password typed into the form still opens the account after the owner of the address followed the mailed link)`);
+  }
+}
+
+/** Every action of REQUIRED_ACTIONS once and on, and the address proven before the password is chosen. */
+function checkRequiredActions(realm: Realm, problems: string[]): void {
+  const actions = list(realm["requiredActions"]).filter(isRecord);
+  if (actions.length === 0) {
+    problems.push("requiredActions must be listed (Keycloak's defaults leave UPDATE_EMAIL off, and a user's address is then editable on the profile forms)");
+    return;
+  }
+  const named = (alias: string) => actions.filter((action) => action["alias"] === alias);
+  for (const [alias, why] of Object.entries(REQUIRED_ACTIONS)) {
+    const [action, ...again] = named(alias);
+    if (!action || again.length > 0 || action["enabled"] !== true || action["providerId"] !== alias) {
+      problems.push(`required action ${alias}: must be listed once, enabled, with the providerId ${alias} (${why})`);
+    }
+  }
+  // Keycloak runs a user's pending actions in the order of their priority, lowest first.
+  const [verify, password] = ["VERIFY_EMAIL", "UPDATE_PASSWORD"].map((alias) => named(alias)[0]?.["priority"]);
+  if (typeof verify !== "number" || typeof password !== "number" || verify >= password) {
+    problems.push(`required action VERIFY_EMAIL must run before UPDATE_PASSWORD, by a lower priority (has: ${shown(verify)} and ${shown(password)}); the session that signed up would otherwise choose the password`);
+  }
+  const updateEmail = named("UPDATE_EMAIL")[0]?.["config"];
+  if (isRecord(updateEmail) && String(updateEmail["verifyEmail"]).toLowerCase() === "false") {
+    problems.push('required action UPDATE_EMAIL: config.verifyEmail must not be "false" (an address would change without a mail to it)');
+  }
+}
+
+/** Login pages, the pages of required actions and mailed links stop working soon. */
+function checkLifespans(realm: Realm, problems: string[]): void {
+  for (const [key, longest] of Object.entries(MAX_LIFESPANS)) {
+    const seconds = realm[key];
+    if (typeof seconds !== "number" || !Number.isInteger(seconds) || seconds < 1 || seconds > longest) {
+      problems.push(`${key} must be a number of seconds from 1 to ${longest} (has: ${shown(seconds)})`);
+    }
+  }
+}
+
+/**
+ * The verification mail carries its link and tells a person who never signed up to leave it alone. Keycloak formats
+ * the text as a message pattern, in which an apostrophe starts a quotation and is dropped.
+ */
+function checkVerificationMail(realm: Realm, problems: string[]): void {
+  const texts = englishTexts(realm);
+  for (const key of VERIFICATION_MAIL_KEYS) {
+    const text = texts[key];
+    const where = `localizationTexts.en.${key}`;
+    if (typeof text !== "string" || !text.includes("{0}") || !text.includes(VERIFICATION_MAIL_WARNING)) {
+      problems.push(`${where} must hold the link {0} and the sentence "${VERIFICATION_MAIL_WARNING}"`);
+    } else if (text.includes("'")) {
+      problems.push(`${where} must not contain an apostrophe (in a message pattern it starts a quotation and is dropped)`);
+    }
+  }
+}
+
+/**
  * Whoever signs up chooses a password and may forget it: "Forgot Password?" mails the account's address a link that
  * sets a new one, which replaces the old. The flow behind it stays Keycloak's own, whose only proof is that link.
  */
@@ -446,7 +592,7 @@ function checkPasswordReset(realm: Realm, problems: string[]): void {
   if (bound !== undefined && bound !== RESET_CREDENTIALS_FLOW) {
     problems.push(`resetCredentialsFlow must be Keycloak's "${RESET_CREDENTIALS_FLOW}" or left out (has: ${shown(bound)})`);
   }
-  if (flowsIn(realm).some((flow) => flow["alias"] === RESET_CREDENTIALS_FLOW)) {
+  if (flowNamed(realm, RESET_CREDENTIALS_FLOW)) {
     problems.push(`authentication flow "${RESET_CREDENTIALS_FLOW}": must not be defined in the file (an import would replace Keycloak's flow, which resets a password only through the mailed link)`);
   }
 }
@@ -516,7 +662,7 @@ function checkGoogleLogin(realm: Realm, problems: string[]): void {
     if (alias === FIRST_BROKER_LOGIN_FLOW) {
       problems.push(`authentication flow "${alias}": must not be defined in the file (an import would replace Keycloak's flow, which asks the owner of an existing account before it links a provider to it)`);
     }
-    if (list(flow["authenticationExecutions"]).filter(isRecord).some((step) => step["authenticator"] === AUTO_LINK_STEP)) {
+    if (stepsIn(flow).some((step) => step["authenticator"] === AUTO_LINK_STEP)) {
       problems.push(`authentication flow "${alias}": the step ${AUTO_LINK_STEP} is not allowed (it links a provider's login to an existing account without asking its owner)`);
     }
   }
@@ -566,6 +712,10 @@ export function checkRealm(realm: Realm): string[] {
   checkPlatformAdmin(realm, problems);
   checkAdminClientsCarryNoAudience(realm, problems);
   checkEmailVerification(realm, problems);
+  checkRegistrationSetsPasswordAfterVerification(realm, problems);
+  checkRequiredActions(realm, problems);
+  checkLifespans(realm, problems);
+  checkVerificationMail(realm, problems);
   checkPasswordReset(realm, problems);
   checkGoogleLogin(realm, problems);
 

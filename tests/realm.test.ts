@@ -3,14 +3,19 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
+  ALWAYS_SET_PASSWORD,
   FIRST_BROKER_LOGIN_FLOW,
   GOOGLE_SCOPES,
   GOOGLE_SETTINGS,
+  MAX_LIFESPANS,
   PLATFORM_ADMIN,
   REALM_PLACEHOLDERS,
+  REGISTRATION_FLOW,
+  REQUIRED_ACTIONS,
   RESET_CREDENTIALS_FLOW,
   SMTP_SETTINGS,
   TOKEN_CLIENTS,
+  VERIFICATION_MAIL_WARNING,
   checkRealm,
   placeholdersIn,
 } from "../src/realm-check.js";
@@ -51,6 +56,13 @@ const mutated = (change: (r: Json) => void): string[] => {
 /** A top-level flow as a change might add it to the file. */
 const addFlow = (r: Json, alias: string, ...steps: Json[]): void => {
   r["authenticationFlows"] = [...(r["authenticationFlows"] ?? []), { alias, providerId: "basic-flow", topLevel: true, builtIn: false, authenticationExecutions: steps }];
+};
+const flowOf = (r: Json, alias: string): Json => r["authenticationFlows"].find((flow: Json) => flow["alias"] === alias);
+const stepsOf = (r: Json, alias: string): Json[] => flowOf(r, alias)["authenticationExecutions"];
+/** A step of a flow by its authenticator. */
+const stepOf = (r: Json, alias: string, authenticator: string): Json => stepsOf(r, alias).find((step) => step["authenticator"] === authenticator) as Json;
+const withoutFlow = (r: Json, alias: string): void => {
+  r["authenticationFlows"] = r["authenticationFlows"].filter((flow: Json) => flow["alias"] !== alias);
 };
 type Weakening = [name: string, change: (r: Json) => void, expected: RegExp];
 /** The realm with one change must give a problem that matches. */
@@ -324,6 +336,99 @@ describe("e-mail verification", () => {
   });
 });
 
+describe("sign-up sets the password only after the mail link", () => {
+  const FORM = "chance registration form";
+  const PASSWORD_STEP = "registration-password-action";
+  const formStep = (r: Json): Json => stepsOf(r, REGISTRATION_FLOW)[0] as Json;
+  const passwordStep = (r: Json): Json => stepOf(r, FORM, PASSWORD_STEP);
+  /** The option as the admin console stores it: a config of its own, named by the step. */
+  const passwordOnTheForm =
+    (value: unknown) =>
+    (r: Json): void => {
+      r["authenticatorConfig"] = [...(r["authenticatorConfig"] ?? []), { alias: "sign-up password", config: { [ALWAYS_SET_PASSWORD]: value } }];
+      passwordStep(r)["authenticatorConfig"] = "sign-up password";
+    };
+
+  it("runs the realm's own flow: the form alone, its password step required and without the option that asks on the form", () => {
+    const r: Json = realm();
+    expect(r["registrationAllowed"]).toBe(true);
+    expect(r["verifyEmail"]).toBe(true);
+    expect(r["registrationFlow"]).toBe(REGISTRATION_FLOW);
+    expect(stepsOf(r, REGISTRATION_FLOW)).toEqual([{ authenticator: "registration-page-form", authenticatorFlow: true, flowAlias: FORM, requirement: "REQUIRED", priority: 10 }]);
+    expect(flowOf(r, FORM)["providerId"]).toBe("form-flow");
+    expect(stepsOf(r, FORM).map((step) => [step["authenticator"], step["requirement"]])).toEqual([
+      ["registration-user-creation", "REQUIRED"],
+      [PASSWORD_STEP, "REQUIRED"],
+      ["registration-recaptcha-action", "DISABLED"],
+      ["registration-terms-and-conditions", "DISABLED"],
+    ]);
+    expect(passwordStep(r)["authenticatorConfig"]).toBeUndefined();
+    expect(JSON.stringify(r)).not.toContain(ALWAYS_SET_PASSWORD);
+  });
+
+  const weakened: Weakening[] = [
+    ["Keycloak's built-in sign-up, by naming no flow", (r) => delete r["registrationFlow"], /^registrationFlow must be "chance registration" \(the file cannot state the steps of Keycloak's "registration"; has: none\)$/],
+    ["Keycloak's built-in sign-up, by its name", (r) => (r["registrationFlow"] = "registration"), /^registrationFlow must be "chance registration" \(the file cannot state .*; has: registration\)$/],
+    [
+      "another flow of the file bound for sign-up",
+      (r) => {
+        addFlow(r, "quick sign-up");
+        r["registrationFlow"] = "quick sign-up";
+      },
+      /^registrationFlow must be "chance registration" \(has: quick sign-up\)$/,
+    ],
+    ["a file without the sign-up flow", (r) => withoutFlow(r, REGISTRATION_FLOW), /^registration flow "chance registration": must be defined in the file$/],
+    ["a file without any flow", (r) => delete r["authenticationFlows"], /^registration flow "chance registration": must be defined in the file$/],
+    ["a sign-up flow without steps", (r) => (flowOf(r, REGISTRATION_FLOW)["authenticationExecutions"] = []), /^registration flow "chance registration": its only step must be the sign-up form/],
+    ["the form as one way of several", (r) => (formStep(r)["requirement"] = "ALTERNATIVE"), /its only step must be the sign-up form \(registration-page-form, REQUIRED\)/],
+    ["another authenticator in the form's place", (r) => (formStep(r)["authenticator"] = "registration-user-creation"), /its only step must be the sign-up form/],
+    [
+      "a step beside the form",
+      (r) => stepsOf(r, REGISTRATION_FLOW).push({ authenticator: "registration-user-creation", authenticatorFlow: false, requirement: "ALTERNATIVE", priority: 20 }),
+      /its only step must be the sign-up form .*a step beside it could create an account past the form$/,
+    ],
+    ["the form as a plain flow", (r) => (flowOf(r, FORM)["providerId"] = "basic-flow"), /the sign-up form chance registration form must be a flow of the file with providerId form-flow$/],
+    ["a form the file does not define", (r) => (formStep(r)["flowAlias"] = "registration form"), /the sign-up form registration form must be a flow of the file/],
+    ["a form step that names no flow", (r) => delete formStep(r)["flowAlias"], /the sign-up form none must be a flow of the file/],
+    ["the password on the form", passwordOnTheForm("true"), /^registration flow "chance registration": the step registration-password-action must not set always_set_password_on_register_form/],
+    ["the password on the form, the option as a boolean", passwordOnTheForm(true), /must not set always_set_password_on_register_form/],
+    ["the password on the form, the option in capitals", passwordOnTheForm("TRUE"), /must not set always_set_password_on_register_form/],
+    ["the password step switched off", (r) => (passwordStep(r)["requirement"] = "DISABLED"), /the sign-up form must hold the step registration-password-action once, REQUIRED/],
+    [
+      "a form without the password step",
+      (r) => (flowOf(r, FORM)["authenticationExecutions"] = stepsOf(r, FORM).filter((step) => step["authenticator"] !== PASSWORD_STEP)),
+      /the sign-up form must hold the step registration-password-action once/,
+    ],
+    ["the password step twice", (r) => stepsOf(r, FORM).push({ ...passwordStep(r), priority: 80 }), /the sign-up form must hold the step registration-password-action once/],
+  ];
+
+  it.each(weakened)("the check refuses %s", (_name, change, expected) => expectProblem(change, expected));
+
+  it("takes the option set to false, and a step that names a config nobody defined", () => {
+    expect(mutated(passwordOnTheForm("false"))).toEqual([]);
+    expect(mutated((r) => (passwordStep(r)["authenticatorConfig"] = "gone"))).toEqual([]);
+  });
+
+  it("refuses the option whether or not addresses are verified", () => {
+    const problems = mutated((r) => {
+      r["verifyEmail"] = false;
+      passwordOnTheForm("true")(r);
+    });
+    expect(problems).toHaveLength(2);
+    expect(problems[0]).toMatch(/^verifyEmail must be true/);
+    expect(problems[1]).toMatch(/must not set always_set_password_on_register_form/);
+  });
+
+  it("asks for nothing while nobody can sign up", () => {
+    const closed = mutated((r) => {
+      r["registrationAllowed"] = false;
+      delete r["registrationFlow"];
+      withoutFlow(r, REGISTRATION_FLOW);
+    });
+    expect(closed).toEqual([]);
+  });
+});
+
 describe("password reset", () => {
   it("is on, and the flow behind it is Keycloak's own", () => {
     const r: Json = realm();
@@ -439,6 +544,82 @@ describe("Google login", () => {
     expect(read("helm/values.yaml")).toMatch(/^ {2}GOOGLE_CLIENT_ID: ""$/m);
     // prod: empty until the client exists, then its id
     expect(read("helm/values-prod.yaml")).toMatch(/^ {2}GOOGLE_CLIENT_ID: (""|\S+\.apps\.googleusercontent\.com)$/m);
+  });
+});
+
+describe("account takeover protections", () => {
+  const action = (r: Json, alias: string): Json => r["requiredActions"].find((candidate: Json) => candidate["alias"] === alias);
+  const texts = (r: Json): Json => r["localizationTexts"]["en"];
+
+  it("lists every required action it relies on, UPDATE_EMAIL switched on, and proves the address before the password is chosen", () => {
+    const r: Json = realm();
+    for (const alias of Object.keys(REQUIRED_ACTIONS)) {
+      expect(r["requiredActions"].filter((candidate: Json) => candidate["alias"] === alias), alias).toHaveLength(1);
+      expect(action(r, alias), alias).toMatchObject({ providerId: alias, enabled: true });
+    }
+    expect(Object.keys(REQUIRED_ACTIONS)).toContain("UPDATE_EMAIL");
+    expect(action(r, "UPDATE_EMAIL")["config"]).toBeUndefined();
+    expect(action(r, "VERIFY_EMAIL")["priority"]).toBeLessThan(action(r, "UPDATE_PASSWORD")["priority"]);
+  });
+
+  it("keeps login pages, required action pages and mailed links short-lived, and warns in both parts of the verification mail", () => {
+    const r: Json = realm();
+    expect(Object.keys(MAX_LIFESPANS).sort()).toEqual(["accessCodeLifespanLogin", "accessCodeLifespanUserAction", "actionTokenGeneratedByUserLifespan"]);
+    for (const [key, longest] of Object.entries(MAX_LIFESPANS)) {
+      expect(r[key], key).toBeGreaterThan(0);
+      expect(r[key], key).toBeLessThanOrEqual(longest);
+    }
+    for (const key of ["emailVerificationBody", "emailVerificationBodyHtml"]) {
+      expect(texts(r)[key], key).toContain(VERIFICATION_MAIL_WARNING);
+      expect(texts(r)[key], key).toContain("{0}");
+      expect(texts(r)[key], key).not.toContain("'");
+    }
+  });
+
+  const weakened: Weakening[] = [
+    [
+      "UPDATE_EMAIL switched off",
+      (r) => (action(r, "UPDATE_EMAIL")["enabled"] = false),
+      /^required action UPDATE_EMAIL: must be listed once, enabled, with the providerId UPDATE_EMAIL \(Keycloak adds it switched off, and only while it is on .* read-only\)$/,
+    ],
+    ["UPDATE_EMAIL left out of the list", (r) => (r["requiredActions"] = r["requiredActions"].filter((a: Json) => a["alias"] !== "UPDATE_EMAIL")), /^required action UPDATE_EMAIL: must be listed once/],
+    ["no list of required actions, which is Keycloak's defaults with UPDATE_EMAIL off", (r) => delete r["requiredActions"], /^requiredActions must be listed/],
+    ["an empty list of required actions", (r) => (r["requiredActions"] = []), /^requiredActions must be listed/],
+    ["an UPDATE_EMAIL that changes the address without a mail", (r) => (action(r, "UPDATE_EMAIL")["config"] = { verifyEmail: "false" }), /^required action UPDATE_EMAIL: config\.verifyEmail must not be "false"/],
+    ["VERIFY_EMAIL switched off", (r) => (action(r, "VERIFY_EMAIL")["enabled"] = false), /^required action VERIFY_EMAIL: must be listed once, enabled/],
+    ["UPDATE_PASSWORD run by another provider", (r) => (action(r, "UPDATE_PASSWORD")["providerId"] = "delete_account"), /^required action UPDATE_PASSWORD: must be listed once, enabled, with the providerId UPDATE_PASSWORD/],
+    ["UPDATE_PROFILE listed twice", (r) => r["requiredActions"].push({ ...action(r, "UPDATE_PROFILE") }), /^required action UPDATE_PROFILE: must be listed once/],
+    ["VERIFY_PROFILE switched off", (r) => (action(r, "VERIFY_PROFILE")["enabled"] = false), /^required action VERIFY_PROFILE: must be listed once, enabled/],
+    [
+      "the password chosen before the address is proven",
+      (r) => (action(r, "UPDATE_PASSWORD")["priority"] = 45),
+      /^required action VERIFY_EMAIL must run before UPDATE_PASSWORD, by a lower priority \(has: 50 and 45\)/,
+    ],
+    ["the two actions at one priority", (r) => (action(r, "UPDATE_PASSWORD")["priority"] = 50), /^required action VERIFY_EMAIL must run before UPDATE_PASSWORD.*\(has: 50 and 50\)/],
+    ["an action without a priority", (r) => delete action(r, "VERIFY_EMAIL")["priority"], /^required action VERIFY_EMAIL must run before UPDATE_PASSWORD.*\(has: none and 57\)/],
+    ["login pages that stay open for Keycloak's 30 minutes", (r) => (r["accessCodeLifespanLogin"] = 1800), /^accessCodeLifespanLogin must be a number of seconds from 1 to 900 \(has: 1800\)$/],
+    ["no limit for the pages of required actions", (r) => delete r["accessCodeLifespanUserAction"], /^accessCodeLifespanUserAction must be a number of seconds from 1 to 300 \(has: none\)$/],
+    ["mailed links that work for an hour", (r) => (r["actionTokenGeneratedByUserLifespan"] = 3600), /^actionTokenGeneratedByUserLifespan must be a number of seconds from 1 to 300 \(has: 3600\)$/],
+    ["a lifetime written as a string", (r) => (r["actionTokenGeneratedByUserLifespan"] = "300"), /^actionTokenGeneratedByUserLifespan must be a number of seconds/],
+    ["a lifetime of zero", (r) => (r["accessCodeLifespanLogin"] = 0), /^accessCodeLifespanLogin must be a number of seconds from 1 to 900 \(has: 0\)$/],
+    ["a lifetime of half a second", (r) => (r["accessCodeLifespanUserAction"] = 0.5), /^accessCodeLifespanUserAction must be a number of seconds/],
+    ["Keycloak's own verification mail", (r) => delete r["localizationTexts"], /^localizationTexts\.en\.emailVerificationBody must hold the link \{0\} and the sentence "If you did not create this account/],
+    ["texts for another language only", (r) => (r["localizationTexts"] = { sl: texts(r) }), /^localizationTexts\.en\.emailVerificationBodyHtml must hold the link/],
+    ["the warning in the plain part only", (r) => (texts(r)["emailVerificationBodyHtml"] = '<p><a href="{0}">Verify</a></p>'), /^localizationTexts\.en\.emailVerificationBodyHtml must hold the link \{0\} and the sentence/],
+    [
+      "a verification mail without its link",
+      (r) => (texts(r)["emailVerificationBody"] = texts(r)["emailVerificationBody"].replace("{0}", "")),
+      /^localizationTexts\.en\.emailVerificationBody must hold the link \{0\}/,
+    ],
+    ["an apostrophe in the mail text", (r) => (texts(r)["emailVerificationBody"] += " Don't."), /^localizationTexts\.en\.emailVerificationBody must not contain an apostrophe/],
+  ];
+
+  it.each(weakened)("the check refuses %s", (_name, change, expected) => expectProblem(change, expected));
+
+  it("builds the image with the feature behind UPDATE_EMAIL, named and never switched off", () => {
+    const [buildStage = ""] = read("Dockerfile").split(/^RUN .*kc\.sh build$/m);
+    expect(buildStage).toMatch(/^ {4}KC_FEATURES=update-email$/m);
+    expect(read("Dockerfile")).not.toMatch(/KC_FEATURES_DISABLED/);
   });
 });
 
