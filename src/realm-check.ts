@@ -80,12 +80,108 @@ const GOOGLE_SYNC_MODE = "IMPORT";
 const GOOGLE_CONFIG_KEYS = [...Object.keys(GOOGLE_SETTINGS), "defaultScope", "syncMode"];
 
 /**
- * Keycloak's built-in flow for the first login through a provider. For an address or user name that an account holds
- * already it asks that account's owner before it links the two. A flow of this name in the file would replace it.
+ * Keycloak's built-in flow for the first login through a provider. No provider of the realm runs it: its review page
+ * lets the person change the address the provider sent, and for an account that exists it accepts a mailed link, which
+ * proves the address and leaves the account the password somebody else may have chosen.
  */
 export const FIRST_BROKER_LOGIN_FLOW = "first broker login";
 /** The step that links a provider's login to an existing account without asking anybody. */
 const AUTO_LINK_STEP = "idp-auto-link";
+
+/**
+ * The realm's own first-login flow, for Google and as the realm's default for a provider added later. A new address
+ * and user name get a new account (idp-create-user-if-unique); otherwise the person confirms the link
+ * (idp-confirm-link) and signs in with the existing account's password (idp-username-password-form), then with its
+ * one-time code when it has one. Whoever does not know the password uses "Forgot Password?" on that page: the reset
+ * mail goes to the account's address, and the new password replaces the old one.
+ */
+export const CHANCE_FIRST_BROKER_LOGIN_FLOW = "chance first broker login";
+/** The only steps of that flow; another one needs a rule of its own here first. */
+const FIRST_BROKER_LOGIN_STEPS = ["idp-create-user-if-unique", "idp-confirm-link", "idp-username-password-form", "conditional-user-configured", "auth-otp-form"];
+/** Steps of Keycloak that would undo the flow, each with what it does. */
+const FORBIDDEN_BROKER_STEPS: Readonly<Record<string, string>> = {
+  "idp-review-profile": "its page lets the person change the address the provider sent, so the new account could carry somebody else's",
+  "idp-email-verification": "a mailed link proves the address and leaves the existing account the password a stranger may have chosen",
+  [AUTO_LINK_STEP]: "it links a provider's login to an existing account without asking its owner",
+  "idp-detect-existing-broker-user": "it takes the existing account without any proof",
+  "idp-confirm-override-link": "it replaces the provider login the account is linked to",
+};
+
+/**
+ * A Google user's name here is "google." and Google's id of the account, set by the provider's only mapper. Keycloak
+ * looks for an existing account by the address and then by the user name the new one would get, which by default is
+ * what the provider calls the person: somebody who signed up under that name would catch the person's first Google
+ * login at "Account already exists". An address as a user name would do the same, so the user profile refuses "@".
+ */
+export const GOOGLE_USERNAME_TEMPLATE = "google.${CLAIM.sub}";
+const USERNAME_MAPPER = "oidc-username-idp-mapper";
+const USERNAME_MAPPER_KEYS = ["template", "target", "syncMode"];
+const USER_PROFILE_PROVIDER = "org.keycloak.userprofile.UserProfileProvider";
+/** Names the user name pattern has to take, and one it has to refuse. */
+const USERNAMES = { allowed: ["google.112233445566778899", "platform-admin"], refused: "somebody@example.com" };
+
+/** Keycloak keeps the description of a flow, a client, a role and a client scope in a column of this many characters. */
+export const MAX_DESCRIPTION = 255;
+
+/**
+ * Sign-up runs the realm's own flow, so the file states every step of it. With verifyEmail on, Keycloak's password
+ * step keeps the password off the form, stores none and gives the new account the required action UPDATE_PASSWORD,
+ * which runs after the mailed link: whoever proves the address chooses the password. A password typed into the form
+ * would belong to whoever signed up, and would still open the account after the address's owner followed the link.
+ */
+export const REGISTRATION_FLOW = "chance registration";
+const BUILT_IN_REGISTRATION_FLOW = "registration";
+const REGISTRATION_FORM = "registration-page-form";
+const PASSWORD_STEP = "registration-password-action";
+/** The password step's option that puts the password back on the form. */
+export const ALWAYS_SET_PASSWORD = "always_set_password_on_register_form";
+
+/**
+ * The required actions the realm relies on, each with what it is for. A file that lists any action replaces Keycloak's
+ * defaults, so the file lists them all.
+ */
+export const REQUIRED_ACTIONS: Readonly<Record<string, string>> = {
+  VERIFY_EMAIL: "a new account proves its address by the mailed link",
+  UPDATE_PASSWORD: "a new account chooses its password after that link, the platform admin at its first login",
+  UPDATE_EMAIL: "Keycloak adds it switched off, and only while it is on do the profile forms and the account console show the address read-only",
+  UPDATE_PROFILE: "an admin asks a user for a complete profile with it",
+  VERIFY_PROFILE: "a profile that lacks a required field is completed at the next login",
+};
+
+/**
+ * The longest lifetimes, in seconds: of a login page (Keycloak's default is 1800), of a required action's page such as
+ * the new password after the mailed link, and of a link that a user's own request mails (verification, reset).
+ */
+export const MAX_LIFESPANS: Readonly<Record<string, number>> = {
+  accessCodeLifespanLogin: 900,
+  accessCodeLifespanUserAction: 300,
+  actionTokenGeneratedByUserLifespan: 300,
+};
+
+/** What the verification mail tells a person who never signed up, in its plain and its HTML part. */
+export const VERIFICATION_MAIL_WARNING = "If you did not create this account, do not click the link and ignore this mail";
+const VERIFICATION_MAIL_KEYS = ["emailVerificationBody", "emailVerificationBodyHtml"];
+
+/**
+ * No user changes their own address; an admin does it on request. With UPDATE_EMAIL on, a change goes through a link
+ * mailed to the new address, and that link works in any browser: whoever follows it moves the asking account to the
+ * address and marks it verified. A stranger's account could so take over an address whose owner clicks. Switching the
+ * action off is worse (the forms would change the address in place), so its link is made useless instead: it expires
+ * after a second, and the mail does not carry it.
+ */
+export const UPDATE_EMAIL_LIFESPAN = "actionTokenGeneratedByUserLifespan.update-email";
+export const EMAIL_CHANGE_WARNING = "Nothing was changed, and this mail has no link to follow";
+const EMAIL_CHANGE_KEYS = ["emailUpdateConfirmationBody", "emailUpdateConfirmationBodyHtml"];
+
+/**
+ * The realm attributes of the file, each with its value and what it is for. No other is allowed: an attribute can
+ * change behaviour without a word, as a lifetime per kind of link ("actionTokenGeneratedByUserLifespan.verify-email")
+ * overrides the realm's limit for that link.
+ */
+export const REALM_ATTRIBUTES: Readonly<Record<string, { value: string; why: string }>> = {
+  CreateDefaultClientScopes: { value: "true", why: "an import with client scopes of its own creates none of the built-in ones otherwise" },
+  [UPDATE_EMAIL_LIFESPAN]: { value: "1", why: "one second, so the link of an e-mail change never works: followed in any browser it would move the asking account to that address, verified" },
+};
 
 /** Settings the realm file reads from the environment; docker-entrypoint.sh refuses to start without them. */
 export const REALM_PLACEHOLDERS = [
@@ -127,6 +223,45 @@ const shown = (value: unknown): string => (typeof value === "string" ? value : v
 
 /** The authentication flows the file defines; Keycloak adds its built-in ones at import. */
 const flowsIn = (realm: Realm): Record<string, unknown>[] => list(realm["authenticationFlows"]).filter(isRecord);
+
+const flowNamed = (realm: Realm, alias: unknown): Record<string, unknown> | undefined =>
+  typeof alias === "string" ? flowsIn(realm).find((flow) => flow["alias"] === alias) : undefined;
+
+/** A flow's own steps, a subflow counting as one. */
+const stepsIn = (flow: Record<string, unknown> | undefined): Record<string, unknown>[] => list(flow?.["authenticationExecutions"]).filter(isRecord);
+
+/** An authenticator of a flow, with the flow that holds it and the subflow steps that lead there, outermost first. */
+type Step = { authenticator: string; requirement: unknown; priority: unknown; flow: string; via: Record<string, unknown>[] };
+
+/** The authenticators of a flow with every subflow opened. A subflow the file lacks, or one inside itself, is a problem. */
+function stepsOf(realm: Realm, alias: string, where: string, problems: string[], via: Record<string, unknown>[] = [], open: string[] = [alias]): Step[] {
+  const flow = flowNamed(realm, alias);
+  if (!flow) {
+    problems.push(`${where}: the subflow "${alias}" must be defined in the file`);
+    return [];
+  }
+  return stepsIn(flow).flatMap((step): Step[] => {
+    if (step["authenticatorFlow"] !== true) {
+      return [{ authenticator: shown(step["authenticator"]), requirement: step["requirement"], priority: step["priority"], flow: alias, via }];
+    }
+    const subflow = shown(step["flowAlias"]);
+    if (open.includes(subflow)) {
+      problems.push(`${where}: the subflow "${subflow}" contains itself`);
+      return [];
+    }
+    return stepsOf(realm, subflow, where, problems, [...via, step], [...open, subflow]);
+  });
+}
+
+/** Whether Keycloak can reach the step at all, and whether it does so for every user (no condition on the way). */
+const reachable = (step: Step): boolean => step.requirement !== "DISABLED" && step.via.every((parent) => parent["requirement"] !== "DISABLED");
+const unconditional = (step: Step): boolean => step.via.every((parent) => parent["requirement"] === "REQUIRED" || parent["requirement"] === "ALTERNATIVE");
+
+/** The realm's own texts for the English pages and mails; a key that is missing keeps Keycloak's text. */
+function englishTexts(realm: Realm): Record<string, unknown> {
+  const texts = isRecord(realm["localizationTexts"]) ? realm["localizationTexts"]["en"] : undefined;
+  return isRecord(texts) ? texts : {};
+}
 
 function client(realm: Realm, clientId: string): Record<string, unknown> | undefined {
   return list(realm["clients"]).filter(isRecord).find((candidate) => candidate["clientId"] === clientId);
@@ -216,10 +351,6 @@ function checkProtocolMappers(name: string, owner: Record<string, unknown>, prob
  * role of one organization into another, so the group mapper never adds them.
  */
 function checkOrganizationScope(realm: Realm, problems: string[]): void {
-  const attributes = isRecord(realm["attributes"]) ? realm["attributes"] : {};
-  if (attributes["CreateDefaultClientScopes"] !== "true") {
-    problems.push('the realm attribute CreateDefaultClientScopes must be "true" (an import with its own client scopes creates none of the built-in ones otherwise)');
-  }
   const scopes = list(realm["clientScopes"]).filter(isRecord);
   for (const other of scopes.filter((scope) => scope["name"] !== ORGANIZATION_SCOPE)) {
     problems.push(`client scope ${String(other["name"])}: not allowed (the realm file defines only "${ORGANIZATION_SCOPE}"; the built-in ones come from CreateDefaultClientScopes)`);
@@ -433,6 +564,213 @@ function checkEmailVerification(realm: Realm, problems: string[]): void {
 }
 
 /**
+ * The sign-up flow is the realm's own and holds one step, the form; the form holds the password step once, required
+ * (without it a new account would get neither a password nor the action that asks for one), and nothing switches that
+ * step back to a password on the form.
+ */
+function checkRegistrationSetsPasswordAfterVerification(realm: Realm, problems: string[]): void {
+  // Nobody signs up: there is no form whose password could come too early.
+  if (realm["registrationAllowed"] !== true) return;
+  const bound = realm["registrationFlow"];
+  if (bound !== REGISTRATION_FLOW) {
+    const builtIn = bound === undefined || bound === BUILT_IN_REGISTRATION_FLOW;
+    problems.push(`registrationFlow must be "${REGISTRATION_FLOW}" (${builtIn ? `the file cannot state the steps of Keycloak's "${BUILT_IN_REGISTRATION_FLOW}"; ` : ""}has: ${shown(bound)})`);
+  }
+  const where = `registration flow "${REGISTRATION_FLOW}"`;
+  const top = flowNamed(realm, REGISTRATION_FLOW);
+  if (!top) {
+    problems.push(`${where}: must be defined in the file`);
+    return;
+  }
+  const [formStep, ...beside] = stepsIn(top);
+  if (!formStep || beside.length > 0 || formStep["authenticator"] !== REGISTRATION_FORM || formStep["authenticatorFlow"] !== true || formStep["requirement"] !== "REQUIRED") {
+    problems.push(`${where}: its only step must be the sign-up form (${REGISTRATION_FORM}, REQUIRED); a step beside it could create an account past the form`);
+    return;
+  }
+  const form = flowNamed(realm, formStep["flowAlias"]);
+  if (form?.["providerId"] !== "form-flow") {
+    problems.push(`${where}: the sign-up form ${shown(formStep["flowAlias"])} must be a flow of the file with providerId form-flow`);
+    return;
+  }
+  const passwordSteps = stepsIn(form).filter((step) => step["authenticator"] === PASSWORD_STEP);
+  const [passwordStep] = passwordSteps;
+  if (!passwordStep || passwordSteps.length > 1 || passwordStep["requirement"] !== "REQUIRED") {
+    problems.push(`${where}: the sign-up form must hold the step ${PASSWORD_STEP} once, REQUIRED (with verifyEmail on it gives the new account UPDATE_PASSWORD, so the password follows the mailed link)`);
+    return;
+  }
+  const configAlias = passwordStep["authenticatorConfig"];
+  const config = configAlias === undefined ? undefined : list(realm["authenticatorConfig"]).filter(isRecord).find((candidate) => candidate["alias"] === configAlias);
+  const options = isRecord(config?.["config"]) ? config["config"] : {};
+  if (String(options[ALWAYS_SET_PASSWORD]).toLowerCase() === "true") {
+    problems.push(`${where}: the step ${PASSWORD_STEP} must not set ${ALWAYS_SET_PASSWORD} (a password typed into the form still opens the account after the owner of the address followed the mailed link)`);
+  }
+}
+
+/** Every action of REQUIRED_ACTIONS once and on, and the address proven before the password is chosen. */
+function checkRequiredActions(realm: Realm, problems: string[]): void {
+  const actions = list(realm["requiredActions"]).filter(isRecord);
+  if (actions.length === 0) {
+    problems.push("requiredActions must be listed (Keycloak's defaults leave UPDATE_EMAIL off, and a user's address is then editable on the profile forms)");
+    return;
+  }
+  const named = (alias: string) => actions.filter((action) => action["alias"] === alias);
+  for (const [alias, why] of Object.entries(REQUIRED_ACTIONS)) {
+    const [action, ...again] = named(alias);
+    if (!action || again.length > 0 || action["enabled"] !== true || action["providerId"] !== alias) {
+      problems.push(`required action ${alias}: must be listed once, enabled, with the providerId ${alias} (${why})`);
+    }
+  }
+  // Keycloak runs a user's pending actions in the order of their priority, lowest first.
+  const [verify, password] = ["VERIFY_EMAIL", "UPDATE_PASSWORD"].map((alias) => named(alias)[0]?.["priority"]);
+  if (typeof verify !== "number" || typeof password !== "number" || verify >= password) {
+    problems.push(`required action VERIFY_EMAIL must run before UPDATE_PASSWORD, by a lower priority (has: ${shown(verify)} and ${shown(password)}); the session that signed up would otherwise choose the password`);
+  }
+  const updateEmail = named("UPDATE_EMAIL")[0]?.["config"];
+  if (isRecord(updateEmail) && String(updateEmail["verifyEmail"]).toLowerCase() === "false") {
+    problems.push('required action UPDATE_EMAIL: config.verifyEmail must not be "false" (an address would change without a mail to it)');
+  }
+}
+
+/** Login pages, the pages of required actions and mailed links stop working soon. */
+function checkLifespans(realm: Realm, problems: string[]): void {
+  for (const [key, longest] of Object.entries(MAX_LIFESPANS)) {
+    const seconds = realm[key];
+    if (typeof seconds !== "number" || !Number.isInteger(seconds) || seconds < 1 || seconds > longest) {
+      problems.push(`${key} must be a number of seconds from 1 to ${longest} (has: ${shown(seconds)})`);
+    }
+  }
+}
+
+/**
+ * The verification mail carries its link and tells a person who never signed up to leave it alone. Keycloak formats
+ * the text as a message pattern, in which an apostrophe starts a quotation and is dropped.
+ */
+function checkVerificationMail(realm: Realm, problems: string[]): void {
+  const texts = englishTexts(realm);
+  for (const key of VERIFICATION_MAIL_KEYS) {
+    const text = texts[key];
+    const where = `localizationTexts.en.${key}`;
+    if (typeof text !== "string" || !text.includes("{0}") || !text.includes(VERIFICATION_MAIL_WARNING)) {
+      problems.push(`${where} must hold the link {0} and the sentence "${VERIFICATION_MAIL_WARNING}"`);
+    } else if (text.includes("'")) {
+      problems.push(`${where} must not contain an apostrophe (in a message pattern it starts a quotation and is dropped)`);
+    }
+  }
+}
+
+/** The mail of an e-mail change says that nothing changed and carries no link, in both of its parts. */
+function checkNoEmailChangeByMail(realm: Realm, problems: string[]): void {
+  const texts = englishTexts(realm);
+  for (const key of EMAIL_CHANGE_KEYS) {
+    const text = texts[key];
+    const where = `localizationTexts.en.${key}`;
+    if (typeof text !== "string" || !text.includes(EMAIL_CHANGE_WARNING)) {
+      problems.push(`${where} must say "${EMAIL_CHANGE_WARNING}" (Keycloak's own text asks the reader to follow the link)`);
+    } else if (text.includes("{0}")) {
+      problems.push(`${where} must leave out the link {0} (whoever follows it moves the asking account to that address)`);
+    } else if (text.includes("'")) {
+      problems.push(`${where} must not contain an apostrophe (in a message pattern it starts a quotation and is dropped)`);
+    }
+  }
+}
+
+/** Exactly the attributes of REALM_ATTRIBUTES, with their values. */
+function checkRealmAttributes(realm: Realm, problems: string[]): void {
+  const attributes = isRecord(realm["attributes"]) ? realm["attributes"] : {};
+  for (const [key, { value, why }] of Object.entries(REALM_ATTRIBUTES)) {
+    if (attributes[key] !== value) problems.push(`realm attribute ${key} must be "${value}" (${why}; has: ${shown(attributes[key])})`);
+  }
+  for (const key of Object.keys(attributes).filter((name) => !(name in REALM_ATTRIBUTES))) {
+    problems.push(`realm attribute ${key}: not allowed (only ${Object.keys(REALM_ATTRIBUTES).join(", ")}; a lifetime per kind of link, for one, would override the realm's limit)`);
+  }
+}
+
+/**
+ * One language. The realm's own mail texts are English; in another language Keycloak would send its own, with the
+ * link of an e-mail change and without the warning of the verification mail.
+ */
+function checkLocales(realm: Realm, problems: string[]): void {
+  if (realm["internationalizationEnabled"] !== false) {
+    problems.push(`internationalizationEnabled must be false (the realm's mail texts exist in English only; has: ${shown(realm["internationalizationEnabled"])})`);
+  }
+  const locales = [...strings(realm["supportedLocales"]), ...(realm["defaultLocale"] === undefined || realm["defaultLocale"] === "" ? [] : [shown(realm["defaultLocale"])])];
+  const others = locales.filter((locale) => locale !== "en");
+  if (others.length > 0) problems.push(`supportedLocales and defaultLocale may only name "en" (has: ${others.join(", ")})`);
+}
+
+/** The profile a component holds: Keycloak keeps it as one JSON string in the component's config. */
+function userProfileIn(realm: Realm): Record<string, unknown>[] | undefined {
+  const components = isRecord(realm["components"]) ? list(realm["components"][USER_PROFILE_PROVIDER]).filter(isRecord) : [];
+  const [component, ...more] = components;
+  if (!component || more.length > 0 || component["providerId"] !== "declarative-user-profile") return undefined;
+  const [text] = isRecord(component["config"]) ? strings(component["config"]["kc.user.profile.config"]) : [];
+  try {
+    const profile: unknown = JSON.parse(text ?? "");
+    return isRecord(profile) ? list(profile["attributes"]).filter(isRecord) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The user profile is Keycloak's default with one more rule: no "@" in a user name. A realm file that holds a profile
+ * replaces the default, so the file keeps Keycloak's own checks of the user name, and the address and the name stay
+ * required and open to the user: the sign-up form is where they are typed.
+ */
+function checkUserProfile(realm: Realm, problems: string[]): void {
+  const where = "user profile";
+  const attributes = userProfileIn(realm);
+  if (!attributes || attributes.length === 0) {
+    problems.push(`${where}: exactly one ${USER_PROFILE_PROVIDER} component (declarative-user-profile) with the profile as JSON in kc.user.profile.config is required`);
+    return;
+  }
+  const attribute = (name: string) => attributes.find((candidate) => candidate["name"] === name);
+  const username = attribute("username");
+  const validations = isRecord(username?.["validations"]) ? username["validations"] : {};
+  const pattern = isRecord(validations["pattern"]) ? validations["pattern"]["pattern"] : undefined;
+  const keepsOutAt = (): boolean => {
+    try {
+      const allowed = new RegExp(typeof pattern === "string" ? pattern : "$^");
+      return !allowed.test(USERNAMES.refused) && USERNAMES.allowed.every((name) => allowed.test(name));
+    } catch {
+      return false;
+    }
+  };
+  if (!keepsOutAt()) {
+    problems.push(`${where}: the user name needs a pattern that refuses "@" and takes ${USERNAMES.allowed.join(" and ")} (a user name that is somebody's address would catch that person's first Google login)`);
+  }
+  for (const validation of ["length", "username-prohibited-characters", "up-username-not-idn-homograph"]) {
+    if (!isRecord(validations[validation])) problems.push(`${where}: the user name must keep Keycloak's validation ${validation}`);
+  }
+  for (const name of ["email", "firstName", "lastName"]) {
+    const found = attribute(name);
+    const editors = isRecord(found?.["permissions"]) ? strings(found["permissions"]["edit"]) : [];
+    const requiredOf = isRecord(found?.["required"]) ? strings(found["required"]["roles"]) : [];
+    if (!editors.includes("user") || !requiredOf.includes("user")) {
+      problems.push(`${where}: ${name} must be required of the user and editable by the user (the sign-up form asks for it)`);
+    }
+  }
+}
+
+/** The database refuses a longer description ("value too long for type character varying(255)"), and with it the import. */
+function checkDescriptions(realm: Realm, problems: string[]): void {
+  const described: [kind: string, items: unknown, name: string][] = [
+    ["authentication flow", realm["authenticationFlows"], "alias"],
+    ["client", realm["clients"], "clientId"],
+    ["realm role", isRecord(realm["roles"]) ? realm["roles"]["realm"] : [], "name"],
+    ["client scope", realm["clientScopes"], "name"],
+  ];
+  for (const [kind, items, name] of described) {
+    for (const item of list(items).filter(isRecord)) {
+      const description = item["description"];
+      if (typeof description === "string" && description.length > MAX_DESCRIPTION) {
+        problems.push(`${kind} ${shown(item[name])}: the description has ${description.length} characters, and Keycloak keeps at most ${MAX_DESCRIPTION}`);
+      }
+    }
+  }
+}
+
+/**
  * Whoever signs up chooses a password and may forget it: "Forgot Password?" mails the account's address a link that
  * sets a new one, which replaces the old. The flow behind it stays Keycloak's own, whose only proof is that link.
  */
@@ -446,8 +784,76 @@ function checkPasswordReset(realm: Realm, problems: string[]): void {
   if (bound !== undefined && bound !== RESET_CREDENTIALS_FLOW) {
     problems.push(`resetCredentialsFlow must be Keycloak's "${RESET_CREDENTIALS_FLOW}" or left out (has: ${shown(bound)})`);
   }
-  if (flowsIn(realm).some((flow) => flow["alias"] === RESET_CREDENTIALS_FLOW)) {
+  if (flowNamed(realm, RESET_CREDENTIALS_FLOW)) {
     problems.push(`authentication flow "${RESET_CREDENTIALS_FLOW}": must not be defined in the file (an import would replace Keycloak's flow, which resets a password only through the mailed link)`);
+  }
+}
+
+/**
+ * The first login through a provider: the realm's own flow, also as the default of a provider added later, with only
+ * the steps listed above. An account that exists is linked after its own password and no other way.
+ */
+function checkFirstBrokerLoginFlow(realm: Realm, problems: string[]): void {
+  const bound = realm["firstBrokerLoginFlow"];
+  if (bound !== CHANCE_FIRST_BROKER_LOGIN_FLOW) {
+    problems.push(`firstBrokerLoginFlow must be "${CHANCE_FIRST_BROKER_LOGIN_FLOW}" (a provider that names no flow runs the realm's; has: ${shown(bound)})`);
+  }
+  const where = `first-login flow "${CHANCE_FIRST_BROKER_LOGIN_FLOW}"`;
+  const top = flowNamed(realm, CHANCE_FIRST_BROKER_LOGIN_FLOW);
+  if (top?.["topLevel"] !== true || top["providerId"] !== "basic-flow") {
+    problems.push(`${where}: must be defined in the file as a top-level flow with providerId basic-flow`);
+    return;
+  }
+  const steps = stepsOf(realm, CHANCE_FIRST_BROKER_LOGIN_FLOW, where, problems);
+  // Switched off counts too: one click in the admin console switches it on.
+  for (const step of steps) {
+    const harm = FORBIDDEN_BROKER_STEPS[step.authenticator];
+    if (harm) problems.push(`${where}: the step ${step.authenticator} is not allowed (${harm})`);
+    else if (!FIRST_BROKER_LOGIN_STEPS.includes(step.authenticator)) {
+      problems.push(`${where}: the step ${step.authenticator} is not allowed (only ${FIRST_BROKER_LOGIN_STEPS.join(", ")})`);
+    }
+  }
+  const running = (authenticator: string) => steps.filter((step) => step.authenticator === authenticator && reachable(step));
+  const [create, ...moreCreates] = running("idp-create-user-if-unique");
+  if (!create || moreCreates.length > 0 || create.requirement !== "ALTERNATIVE" || !unconditional(create)) {
+    problems.push(`${where}: idp-create-user-if-unique must run once, ALTERNATIVE (a new address gets an account, a taken one goes on to the link)`);
+  }
+  const [confirm, ...moreConfirms] = running("idp-confirm-link");
+  const [password, ...morePasswords] = running("idp-username-password-form");
+  const inOrder =
+    confirm !== undefined &&
+    password !== undefined &&
+    moreConfirms.length + morePasswords.length === 0 &&
+    confirm.requirement === "REQUIRED" &&
+    password.requirement === "REQUIRED" &&
+    confirm.flow === password.flow &&
+    typeof confirm.priority === "number" &&
+    typeof password.priority === "number" &&
+    confirm.priority < password.priority &&
+    unconditional(password);
+  if (!inOrder) {
+    problems.push(`${where}: an existing account is linked only after idp-confirm-link and then idp-username-password-form, each once and REQUIRED, in one subflow (the person confirms, then signs in with that account's password)`);
+  }
+  // The code is asked in a subflow of its own, right below the password's flow and after the password.
+  const [condition, ...moreConditions] = running("conditional-user-configured");
+  const [code, ...moreCodes] = running("auth-otp-form");
+  const gate = code?.via.at(-1);
+  const afterPassword =
+    password !== undefined &&
+    condition !== undefined &&
+    code !== undefined &&
+    moreConditions.length + moreCodes.length === 0 &&
+    condition.requirement === "REQUIRED" &&
+    code.requirement === "REQUIRED" &&
+    condition.flow === code.flow &&
+    code.via.length === password.via.length + 1 &&
+    password.via.every((parent, depth) => parent === code.via[depth]) &&
+    gate?.["requirement"] === "CONDITIONAL" &&
+    typeof gate["priority"] === "number" &&
+    typeof password.priority === "number" &&
+    gate["priority"] > password.priority;
+  if (!afterPassword) {
+    problems.push(`${where}: after the password, a CONDITIONAL subflow with conditional-user-configured and auth-otp-form, both REQUIRED, asks for the account's one-time code (a provider login would otherwise get past the account's second factor)`);
   }
 }
 
@@ -463,8 +869,9 @@ const GOOGLE_OFF: Readonly<Record<string, string>> = {
 /**
  * Google login: one provider, Google, on the login page next to the password form, with its client from the
  * environment. trustEmail makes an address that Google has verified count as verified here, so a Google user needs no
- * verification mail. The first login of a Google user runs Keycloak's first-login flow, which the file neither replaces
- * nor copies with a step that links silently.
+ * verification mail. The first login of a Google user runs the realm's own first-login flow; the file leaves
+ * Keycloak's flow of that purpose alone, and no flow of the file links silently. The provider's one mapper names its
+ * users by Google's id.
  */
 function checkGoogleLogin(realm: Realm, problems: string[]): void {
   const providers = list(realm["identityProviders"]);
@@ -490,6 +897,10 @@ function checkGoogleLogin(realm: Realm, problems: string[]): void {
   for (const [key, why] of Object.entries(GOOGLE_OFF)) {
     if (google[key] === true) problems.push(`${where}: ${key} must be off (${why})`);
   }
+  const first = google["firstBrokerLoginFlowAlias"];
+  if (first !== CHANCE_FIRST_BROKER_LOGIN_FLOW) {
+    problems.push(`${where}: firstBrokerLoginFlowAlias must be "${CHANCE_FIRST_BROKER_LOGIN_FLOW}" (it links an account that exists only after that account's password; has: ${shown(first)})`);
+  }
   const after = google["postBrokerLoginFlowAlias"];
   if (after !== undefined && after !== "") problems.push(`${where}: postBrokerLoginFlowAlias must be left out (has: ${shown(after)})`);
 
@@ -511,12 +922,29 @@ function checkGoogleLogin(realm: Realm, problems: string[]): void {
     problems.push(`${where}: config.${key} is not allowed (only ${GOOGLE_CONFIG_KEYS.join(", ")})`);
   }
 
+  // A provider mapper can give every Google user a role, a group or an attribute; the only one sets the user name.
+  const mappers = list(realm["identityProviderMappers"]);
+  const namesByGoogleId = (mapper: unknown): boolean => {
+    if (!isRecord(mapper) || mapper["identityProviderAlias"] !== GOOGLE_PROVIDER || mapper["identityProviderMapper"] !== USERNAME_MAPPER) return false;
+    const settings = isRecord(mapper["config"]) ? mapper["config"] : {};
+    // LOCAL names the account; BROKER_ID and BROKER_USERNAME only change what the link to Google records.
+    const local = settings["target"] === undefined || settings["target"] === "LOCAL";
+    return settings["template"] === GOOGLE_USERNAME_TEMPLATE && local && Object.keys(settings).every((key) => USERNAME_MAPPER_KEYS.includes(key));
+  };
+  for (const other of mappers.filter((mapper) => !namesByGoogleId(mapper))) {
+    const name = isRecord(other) ? `"${shown(other["name"])}" (${shown(other["identityProviderMapper"])})` : "that is not an object";
+    problems.push(`identity provider mapper ${name}: not allowed (the only one is ${USERNAME_MAPPER} on "${GOOGLE_PROVIDER}" with the template ${GOOGLE_USERNAME_TEMPLATE} and the target LOCAL)`);
+  }
+  if (mappers.filter(namesByGoogleId).length !== 1) {
+    problems.push(`${where}: exactly one user name mapper is required (${USERNAME_MAPPER}, template ${GOOGLE_USERNAME_TEMPLATE}), so that nobody's user name catches another person's first Google login`);
+  }
+
   for (const flow of flowsIn(realm)) {
     const alias = shown(flow["alias"]);
     if (alias === FIRST_BROKER_LOGIN_FLOW) {
-      problems.push(`authentication flow "${alias}": must not be defined in the file (an import would replace Keycloak's flow, which asks the owner of an existing account before it links a provider to it)`);
+      problems.push(`authentication flow "${alias}": must not be defined in the file (it would stand in for Keycloak's flow of that name; the realm's own is "${CHANCE_FIRST_BROKER_LOGIN_FLOW}")`);
     }
-    if (list(flow["authenticationExecutions"]).filter(isRecord).some((step) => step["authenticator"] === AUTO_LINK_STEP)) {
+    if (stepsIn(flow).some((step) => step["authenticator"] === AUTO_LINK_STEP)) {
       problems.push(`authentication flow "${alias}": the step ${AUTO_LINK_STEP} is not allowed (it links a provider's login to an existing account without asking its owner)`);
     }
   }
@@ -566,7 +994,17 @@ export function checkRealm(realm: Realm): string[] {
   checkPlatformAdmin(realm, problems);
   checkAdminClientsCarryNoAudience(realm, problems);
   checkEmailVerification(realm, problems);
+  checkRegistrationSetsPasswordAfterVerification(realm, problems);
+  checkRequiredActions(realm, problems);
+  checkLifespans(realm, problems);
+  checkVerificationMail(realm, problems);
+  checkNoEmailChangeByMail(realm, problems);
+  checkRealmAttributes(realm, problems);
+  checkLocales(realm, problems);
+  checkUserProfile(realm, problems);
+  checkDescriptions(realm, problems);
   checkPasswordReset(realm, problems);
+  checkFirstBrokerLoginFlow(realm, problems);
   checkGoogleLogin(realm, problems);
 
   const used = placeholdersIn(realm);

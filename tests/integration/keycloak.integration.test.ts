@@ -1,8 +1,9 @@
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { DockerComposeEnvironment, Wait } from "testcontainers";
 import type { StartedDockerComposeEnvironment } from "testcontainers";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { EMAIL_CHANGE_WARNING, GOOGLE_USERNAME_TEMPLATE, VERIFICATION_MAIL_WARNING } from "../../src/realm-check.js";
 
 // Starts compose.yaml (the image built from the Dockerfile, with its database and the mail catcher) and checks what
 // the services rely on.
@@ -60,7 +61,9 @@ async function api(token: string, method: string, path: string, body?: unknown) 
 const claims = (jwt: string): Json => JSON.parse(Buffer.from(jwt.split(".")[1] ?? "", "base64url").toString("utf8")) as Json;
 
 /** A verified user with a password; returns its id. */
-async function createUser(admin: string, username: string): Promise<string> {
+async function createUser(admin: string, username: string, more: { password?: string; otpSecret?: string } = {}): Promise<string> {
+  // A one-time code as an authenticator app would hold it: Keycloak's defaults, the secret as plain text.
+  const otp = { type: "otp", secretData: JSON.stringify({ value: more.otpSecret }), credentialData: JSON.stringify({ subType: "totp", digits: 6, period: 30, algorithm: "HmacSHA1" }) };
   const created = await api(admin, "POST", "/users", {
     username,
     email: `${username}@example.com`,
@@ -68,10 +71,19 @@ async function createUser(admin: string, username: string): Promise<string> {
     lastName: "User",
     enabled: true,
     emailVerified: true,
-    credentials: [{ type: "password", value: "Integration-test-1", temporary: false }],
+    credentials: [{ type: "password", value: more.password ?? "Integration-test-1", temporary: false }, ...(more.otpSecret === undefined ? [] : [otp])],
   });
   expect(created.status).toBe(201);
   return created.location?.split("/").at(-1) ?? "";
+}
+
+/** The code an authenticator app shows for that secret now (RFC 6238: SHA-1, six digits, 30 seconds). */
+function oneTimeCode(secret: string): string {
+  const counter = Buffer.alloc(8);
+  counter.writeBigUInt64BE(BigInt(Math.floor(Date.now() / 30_000)));
+  const mac = createHmac("sha1", secret).update(counter).digest();
+  const offset = (mac.at(-1) ?? 0) & 15;
+  return String((mac.readUInt32BE(offset) & 0x7fffffff) % 1_000_000).padStart(6, "0");
 }
 
 /** Creates the organization of a tenant as the tenants service does (alias = tenant id) and returns its id. */
@@ -99,20 +111,102 @@ async function mailsTo(address: string): Promise<Json[]> {
   return [];
 }
 
-/** Keycloak's sign-up page as the web app opens it (prompt=create), with the cookies that tie the form to it. */
-async function signUpForm(): Promise<{ status: number; html: string; cookies: string }> {
-  const query = new URLSearchParams({
-    client_id: "web",
-    response_type: "code",
-    scope: "openid",
-    redirect_uri: "http://localhost:5173/auth/callback",
-    code_challenge: "integration-test-challenge-0123456789-abcdefghij",
-    code_challenge_method: "S256",
-    prompt: "create",
-  });
-  const page = await fetch(`${BASE}/realms/chance/protocol/openid-connect/auth?${query.toString()}`);
-  const cookies = page.headers.getSetCookie().map((cookie) => cookie.split(";")[0]);
-  return { status: page.status, html: await page.text(), cookies: cookies.join("; ") };
+type Page = { status: number; location: string | null; html: string };
+type Browser = (url: string, form?: Record<string, string>) => Promise<Page>;
+
+/**
+ * One person's browser: it keeps Keycloak's cookies and stops at every redirect, so a test sees where each one leads.
+ * Cookies go by their path, because two realms of one server set cookies of the same name.
+ */
+function browser(): Browser {
+  const jar = new Map<string, { path: string; pair: string }>();
+  return async (url, form) => {
+    const { pathname } = new URL(url);
+    const cookies = [...jar.values()].filter(({ path }) => pathname.startsWith(path)).map(({ pair }) => pair);
+    const response = await fetch(url, {
+      method: form ? "POST" : "GET",
+      redirect: "manual",
+      headers: { cookie: cookies.join("; "), ...(form ? { "content-type": "application/x-www-form-urlencoded" } : {}) },
+      ...(form ? { body: new URLSearchParams(form) } : {}),
+    });
+    for (const cookie of response.headers.getSetCookie()) {
+      const [pair = "", ...attributes] = cookie.split(";").map((part) => part.trim());
+      const name = pair.slice(0, pair.indexOf("="));
+      const path = attributes.find((attribute) => /^path=/i.test(attribute))?.slice(5) ?? "/";
+      // Keycloak takes a cookie back by setting it empty.
+      if (pair.endsWith("=")) jar.delete(`${name} ${path}`);
+      else jar.set(`${name} ${path}`, { path, pair });
+    }
+    return { status: response.status, location: response.headers.get("location"), html: await response.text() };
+  };
+}
+
+/** Goes on through the redirects that stay on this Keycloak and returns the first page, or the redirect that leaves it. */
+async function follow(open: Browser, from: Page): Promise<Page> {
+  let page = from;
+  for (let hops = 0; hops < 10 && page.status >= 300 && page.status < 400 && (page.location ?? "").startsWith(BASE); hops += 1) {
+    page = await open(page.location ?? "");
+  }
+  return page;
+}
+
+/** Where the form of a Keycloak page posts to. */
+function formAction(html: string): string {
+  const action = /<form[^>]*\saction="([^"]+)"/.exec(html)?.[1];
+  if (action === undefined) throw new Error(`no form on the page: ${html.slice(0, 300)}`);
+  return action.replaceAll("&amp;", "&");
+}
+
+const REDIRECT_URI = "http://localhost:5173/auth/callback";
+
+/** The address a client sends the browser to for a login (authorization code flow). */
+const authorizeUrl = (clientId: string, more: Record<string, string> = {}): string =>
+  `${BASE}/realms/chance/protocol/openid-connect/auth?${new URLSearchParams({ client_id: clientId, response_type: "code", scope: "openid", redirect_uri: REDIRECT_URI, ...more }).toString()}`;
+
+/** A public client of a test's own that logs in through the browser as the web app does, without its PKCE. */
+async function browserClient(clientId: string): Promise<void> {
+  const created = await api(await masterToken(), "POST", "/clients", { clientId, publicClient: true, standardFlowEnabled: true, redirectUris: [REDIRECT_URI] });
+  expect(created.status).toBe(201);
+}
+
+/** Signs a person in at that address. Keycloak asks for the user name and the password on one page or on two. */
+async function signIn(open: Browser, url: string, username: string, password: string): Promise<Page> {
+  let page = await follow(open, await open(url));
+  for (let forms = 0; forms < 2 && page.status === 200 && page.html.includes('id="kc-form-login"'); forms += 1) {
+    page = await follow(open, await open(formAction(page.html), { username, password }));
+  }
+  return page;
+}
+
+/** Keycloak's sign-up page as the web app opens it (prompt=create). */
+function signUpPage(open: Browser): Promise<Page> {
+  return open(authorizeUrl("web", { code_challenge: "integration-test-challenge-0123456789-abcdefghij", code_challenge_method: "S256", prompt: "create" }));
+}
+
+/**
+ * Signs a person up through that page and returns the page that waits for the mailed link, with its address. Keycloak
+ * sends the mail when it shows that page, so the redirect after the form is part of the sign-up.
+ */
+async function signUp(open: Browser, name: string): Promise<Page & { url: string }> {
+  const form = await signUpPage(open);
+  const sent = await open(formAction(form.html), { username: name, email: `${name}@example.com`, firstName: "Dana", lastName: "Zupan" });
+  expect(sent.status).toBe(302);
+  const url = sent.location ?? "";
+  return { ...(await open(url)), url };
+}
+
+/** The newest mail to an address: its plain and its HTML part. */
+async function mailedText(address: string): Promise<{ text: string; html: string }> {
+  const [mail] = await mailsTo(address);
+  expect(mail, `no mail to ${address}`).toBeDefined();
+  const message = (await (await fetch(`${MAILPIT}/message/${mail?.["ID"]}`)).json()) as Json;
+  return { text: message["Text"] as string, html: message["HTML"] as string };
+}
+
+/** The same, with the link the plain part prints. */
+async function mailedLink(address: string): Promise<{ link: string; text: string; html: string }> {
+  const parts = await mailedText(address);
+  return { ...parts, link: /http\S+\/login-actions\/action-token\?\S+/.exec(parts.text)?.[0] ?? "" };
 }
 
 beforeAll(async () => {
@@ -202,43 +296,384 @@ describe("e-mail verification", () => {
     const [mail] = await mailsTo(address);
     expect(mail, "no mail arrived").toBeDefined();
     expect(mail?.["From"]).toMatchObject({ Name: "Chance", Address: "no-reply@chance.localhost" });
-    const message = (await (await fetch(`${MAILPIT}/message/${mail?.["ID"]}`)).json()) as Json;
-    expect(message["Text"]).toContain(`${BASE}/realms/chance/login-actions/action-token?key=`);
+    const { link, text, html } = await mailedLink(address);
+    expect(link).toContain(`${BASE}/realms/chance/login-actions/action-token?key=`);
+    // The realm's own text, in both parts of the mail.
+    for (const part of [text, html]) expect(part).toContain(`${VERIFICATION_MAIL_WARNING}: without the link nobody can use the account.`);
+    expect(html).toContain(`<a href="${link}"`);
 
     // The mail alone proves nothing: the address counts only once the link is followed.
     expect(((await api(admin, "GET", `/users/${userId}`)).json as Json)["emailVerified"]).toBe(false);
   });
+});
 
-  it("opens the sign-up form for the web app, without a password field while the address is unproven", async () => {
-    const { status, html } = await signUpForm();
+describe("sign-up", () => {
+  const account = async (name: string): Promise<Json> => {
+    const admin = await masterToken();
+    const [user] = (await api(admin, "GET", `/users?username=${name}&exact=true`)).json as Json[];
+    const credentials = (await api(admin, "GET", `/users/${user?.["id"]}/credentials`)).json as Json[];
+    return { ...user, credentials: credentials.map((credential) => credential["type"] as string) };
+  };
+
+  it("runs the realm's own flow, proves the address before the password and keeps pages and links short-lived", async () => {
+    const admin = await masterToken();
+    const realm = (await api(admin, "GET", "")).json as Json;
+    expect(realm).toMatchObject({
+      registrationFlow: "chance registration",
+      accessCodeLifespanLogin: 900,
+      accessCodeLifespanUserAction: 300,
+      actionTokenGeneratedByUserLifespan: 300,
+    });
+    const steps = (await api(admin, "GET", `/authentication/flows/${encodeURIComponent("chance registration")}/executions`)).json as Json[];
+    expect(steps.map((step) => [step["level"], step["providerId"], step["requirement"]])).toEqual([
+      [0, "registration-page-form", "REQUIRED"],
+      [1, "registration-user-creation", "REQUIRED"],
+      [1, "registration-password-action", "REQUIRED"],
+      [1, "registration-recaptcha-action", "DISABLED"],
+      [1, "registration-terms-and-conditions", "DISABLED"],
+    ]);
+    // No config on the password step: the option that asks for the password on the form lives in one.
+    expect(steps.find((step) => step["providerId"] === "registration-password-action")?.["authenticationConfig"]).toBeUndefined();
+
+    const actions = (await api(admin, "GET", "/authentication/required-actions")).json as Json[];
+    const action = (alias: string) => actions.find((candidate) => candidate["alias"] === alias);
+    for (const alias of ["VERIFY_EMAIL", "UPDATE_PASSWORD", "UPDATE_EMAIL", "UPDATE_PROFILE", "VERIFY_PROFILE", "CONFIGURE_TOTP"]) {
+      expect(action(alias)?.["enabled"], alias).toBe(true);
+    }
+    expect(action("VERIFY_EMAIL")?.["priority"]).toBeLessThan(action("UPDATE_PASSWORD")?.["priority"]);
+    // The image has the feature the UPDATE_EMAIL action needs.
+    const server = (await api(admin, "GET", `${BASE}/admin/serverinfo`)).json as Json;
+    expect((server["features"] as Json[]).find((feature) => feature["name"] === "UPDATE_EMAIL")?.["enabled"]).toBe(true);
+  });
+
+  it("opens the form for the web app, without a password field", async () => {
+    const { status, html } = await signUpPage(browser());
     expect(status).toBe(200);
+    expect(html).toMatch(/id="kc-register-form"/);
     expect(html).toMatch(/id="email"/);
-    // With verifyEmail on, Keycloak asks for the password after the mailed link, not on this form.
     expect(html).not.toMatch(/id="password"/);
   });
 
-  it("signs a person up through that form: the mail goes out, and the account has no password until its link", async () => {
-    const { html, cookies } = await signUpForm();
-    const action = /id="kc-register-form"[^>]*\saction="([^"]+)"/.exec(html)?.[1]?.replaceAll("&amp;", "&") ?? "";
-    const name = `dana-${randomUUID().slice(0, 8)}`;
-    const sent = await fetch(action, {
-      method: "POST",
-      redirect: "manual",
-      headers: { cookie: cookies, "content-type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({ username: name, email: `${name}@example.com`, firstName: "Dana", lastName: "Zupan" }),
-    });
-    expect(sent.status).toBe(302);
-    // Keycloak sends the mail when it shows the page that asks for the link, so the browser's next step is part of it.
-    const session = [cookies, ...sent.headers.getSetCookie().map((cookie) => cookie.split(";")[0])].join("; ");
-    const waiting = await fetch(sent.headers.get("location") ?? "", { headers: { cookie: session } });
-    expect(await waiting.text()).toMatch(/verify your email/i);
+  it("refuses an @ in a user name, so nobody signs up under another person's address", async () => {
+    const open = browser();
+    const form = await signUpPage(open);
+    const name = `stranger-${randomUUID().slice(0, 8)}`;
+    const refused = await open(formAction(form.html), { username: `somebody-${name}@example.com`, email: `${name}@example.com`, firstName: "Dana", lastName: "Zupan" });
+    expect(refused.status).toBe(200);
+    expect(refused.html).toContain("A user name cannot contain @.");
+    expect((await api(await masterToken(), "GET", `/users?email=${encodeURIComponent(`${name}@example.com`)}&exact=true`)).json).toEqual([]);
+  });
 
-    const admin = await masterToken();
-    const [user] = (await api(admin, "GET", `/users?username=${name}&exact=true`)).json as Json[];
-    expect(user).toMatchObject({ username: name, email: `${name}@example.com`, emailVerified: false, enabled: true });
-    expect(user?.["requiredActions"]).toContain("UPDATE_PASSWORD");
-    expect((await api(admin, "GET", `/users/${user?.["id"]}/credentials`)).json).toEqual([]);
+  it("creates the account without a password and mails its address the link", async () => {
+    const name = `dana-${randomUUID().slice(0, 8)}`;
+    const waiting = await signUp(browser(), name);
+    expect(waiting.html).toMatch(/verify your email/i);
+
+    expect(await account(name)).toMatchObject({
+      username: name,
+      email: `${name}@example.com`,
+      emailVerified: false,
+      enabled: true,
+      requiredActions: ["VERIFY_EMAIL", "UPDATE_PASSWORD"],
+      credentials: [],
+    });
     expect(await mailsTo(`${name}@example.com`)).toHaveLength(1);
+  });
+
+  it("lets whoever follows the mailed link choose the password, and ends the session that signed up", async () => {
+    // Somebody signs up with an address that is another person's.
+    const name = `owner-${randomUUID().slice(0, 8)}`;
+    const stranger = browser();
+    const waiting = await signUp(stranger, name);
+    const { link, text } = await mailedLink(`${name}@example.com`);
+    expect(text).toContain("The link works for 5 minutes.");
+
+    // The owner opens the link in a browser of their own: Keycloak asks before it goes on, then for the password.
+    const owner = browser();
+    const asked = await owner(link);
+    expect(asked.status).toBe(200);
+    expect(asked.html).not.toMatch(/id="password-new"/);
+    expect((await account(name))["emailVerified"]).toBe(false);
+    const proceed = [...asked.html.matchAll(/href="([^"]+)"/g)].map(([, href = ""]) => href.replaceAll("&amp;", "&")).find((href) => href.includes("/login-actions/action-token?"));
+    const confirmed = await owner(proceed ?? "");
+    expect(confirmed.status).toBe(302);
+    expect(confirmed.location).toContain("execution=UPDATE_PASSWORD");
+    expect(await account(name)).toMatchObject({ emailVerified: true, requiredActions: ["UPDATE_PASSWORD"], credentials: [] });
+
+    const passwordPage = await owner(confirmed.location ?? "");
+    expect(passwordPage.html).toMatch(/id="password-new"/);
+    const chosen = await owner(formAction(passwordPage.html), { "password-new": "Owner-chosen-1234", "password-confirm": "Owner-chosen-1234" });
+    expect(chosen.status).toBe(200);
+    expect(await account(name)).toMatchObject({ emailVerified: true, requiredActions: [], credentials: ["password"] });
+
+    // The browser that signed up waited on the page that asks for the link: it gets neither a password page nor a code.
+    const late = await stranger(waiting.url);
+    expect(late.status).toBe(400);
+    expect(late.location).toBeNull();
+    expect(late.html).not.toMatch(/id="password-new"/);
+  });
+});
+
+describe("a first login through an identity provider", () => {
+  // Google cannot be driven from a test. A second realm of this Keycloak stands in for it, as an OpenID Connect
+  // provider added to the realm afterwards: it names no first-login flow and so runs the realm's own, and it gets
+  // the user name mapper Google has in the realm file.
+  const id = randomUUID().slice(0, 8);
+  const upstream = `upstream-${id}`;
+  const alias = `stand-in-${id}`;
+  const clientId = `it-provider-${id}`;
+  const AT_PROVIDER = { clientSecret: "stand-in-local-secret", password: "Provider-login-1234" }; // hooks:allow local test values
+
+  /** A person as the provider knows them, with an address it has verified; returns the provider's id of the person. */
+  const providerUser = async (username: string, email: string): Promise<string> => {
+    const created = await api(await masterToken(), "POST", `${BASE}/admin/realms/${upstream}/users`, {
+      username,
+      email,
+      emailVerified: true,
+      firstName: "Vera",
+      lastName: "Novak",
+      enabled: true,
+      credentials: [{ type: "password", value: AT_PROVIDER.password, temporary: false }],
+    });
+    expect(created.status).toBe(201);
+    return created.location?.split("/").at(-1) ?? "";
+  };
+
+  /** A provider login for an address that an account holds: up to the page that asks for that account's password. */
+  const upToThePassword = async (open: Browser, name: string): Promise<Page> => {
+    await providerUser(`provider-${name}`, `${name}@example.com`);
+    const exists = await loginAtProvider(open, `provider-${name}`);
+    expect(exists.html).toContain("Account already exists");
+    return follow(open, await open(formAction(exists.html), { submitAction: "linkAccount" }));
+  };
+
+  /** Asks Keycloak for a login through the provider, signs in there and comes back as far as Keycloak goes by itself. */
+  const loginAtProvider = async (open: Browser, username: string): Promise<Page> => {
+    const providerPage = await follow(open, await open(authorizeUrl(clientId, { kc_idp_hint: alias })));
+    return follow(open, await open(formAction(providerPage.html), { username, password: AT_PROVIDER.password }));
+  };
+
+  const linksOf = async (userId: string): Promise<unknown[]> =>
+    ((await api(await masterToken(), "GET", `/users/${userId}/federated-identity`)).json as Json[]).map((link) => link["identityProvider"]);
+
+  beforeAll(async () => {
+    const admin = await masterToken();
+    expect((await api(admin, "POST", `${BASE}/admin/realms`, { realm: upstream, enabled: true })).status).toBe(201);
+    const broker = { clientId: "chance", publicClient: false, secret: AT_PROVIDER.clientSecret, standardFlowEnabled: true, redirectUris: [`${BASE}/realms/chance/broker/${alias}/endpoint`] };
+    expect((await api(admin, "POST", `${BASE}/admin/realms/${upstream}/clients`, broker)).status).toBe(201);
+    // The browser reaches the provider at the published port, Keycloak reaches it inside its own container.
+    const inside = `http://localhost:8080/realms/${upstream}/protocol/openid-connect`;
+    const provider = await api(admin, "POST", "/identity-provider/instances", {
+      alias,
+      providerId: "oidc",
+      enabled: true,
+      trustEmail: true,
+      config: {
+        clientId: broker.clientId,
+        clientSecret: AT_PROVIDER.clientSecret,
+        authorizationUrl: `${BASE}/realms/${upstream}/protocol/openid-connect/auth`,
+        tokenUrl: `${inside}/token`,
+        userInfoUrl: `${inside}/userinfo`,
+        jwksUrl: `${inside}/certs`,
+        issuer: `${BASE}/realms/${upstream}`,
+        validateSignature: "true",
+        useJwksUrl: "true",
+        defaultScope: "openid email profile",
+        syncMode: "IMPORT",
+      },
+    });
+    expect(provider.status).toBe(201);
+    const names = { name: "user name", identityProviderAlias: alias, identityProviderMapper: "oidc-username-idp-mapper", config: { template: "${ALIAS}.${CLAIM.sub}", target: "LOCAL", syncMode: "IMPORT" } };
+    expect((await api(admin, "POST", `/identity-provider/instances/${alias}/mappers`, names)).status).toBe(201);
+    await browserClient(clientId);
+  });
+
+  it("offers Google with the client of compose.yaml, its secret masked, and names Google's users by Google's id of them", async () => {
+    const admin = await masterToken();
+    expect(((await api(admin, "GET", "")).json as Json)["resetPasswordAllowed"]).toBe(true);
+    const google = (await api(admin, "GET", "/identity-provider/instances/google")).json as Json;
+    expect(google).toMatchObject({ alias: "google", providerId: "google", enabled: true, trustEmail: true, storeToken: false });
+    expect(google["hideOnLogin"]).not.toBe(true);
+    expect(google["config"]).toMatchObject({ clientId: "chance-local-placeholder.apps.googleusercontent.com", defaultScope: "openid email profile", syncMode: "IMPORT" });
+    expect(google["config"]["clientSecret"]).toBe("**********");
+    const mappers = (await api(admin, "GET", "/identity-provider/instances/google/mappers")).json as Json[];
+    expect(mappers.map((mapper) => [mapper["identityProviderMapper"], mapper["config"]])).toEqual([
+      ["oidc-username-idp-mapper", { template: GOOGLE_USERNAME_TEMPLATE, target: "LOCAL", syncMode: "IMPORT" }],
+    ]);
+  });
+
+  it("runs the realm's own flow, for Google and for a provider that names none", async () => {
+    const admin = await masterToken();
+    expect(((await api(admin, "GET", "")).json as Json)["firstBrokerLoginFlow"]).toBe("chance first broker login");
+    expect(((await api(admin, "GET", "/identity-provider/instances/google")).json as Json)["firstBrokerLoginFlowAlias"]).toBe("chance first broker login");
+    expect(((await api(admin, "GET", `/identity-provider/instances/${alias}`)).json as Json)["firstBrokerLoginFlowAlias"]).toBeUndefined();
+    const steps = (await api(admin, "GET", `/authentication/flows/${encodeURIComponent("chance first broker login")}/executions`)).json as Json[];
+    expect(steps.map((step) => [step["level"], step["providerId"] ?? step["displayName"], step["requirement"]])).toEqual([
+      [0, "chance first broker login create or link", "REQUIRED"],
+      [1, "idp-create-user-if-unique", "ALTERNATIVE"],
+      [1, "chance first broker login link existing", "ALTERNATIVE"],
+      [2, "idp-confirm-link", "REQUIRED"],
+      [2, "idp-username-password-form", "REQUIRED"],
+      [2, "chance first broker login second factor", "CONDITIONAL"],
+      [3, "conditional-user-configured", "REQUIRED"],
+      [3, "auth-otp-form", "REQUIRED"],
+    ]);
+  });
+
+  it("creates an account for an address nobody holds, verified on the provider's word and named by the provider's id", async () => {
+    const name = `vera-${randomUUID().slice(0, 8)}`;
+    const address = `${name}@example.com`;
+    const providerId = await providerUser(name, address);
+
+    const back = await loginAtProvider(browser(), name);
+    expect(back.status).toBe(302);
+    expect(back.location).toMatch(/^http:\/\/localhost:5173\/auth\/callback\?.*code=/);
+
+    const [user] = (await api(await masterToken(), "GET", `/users?email=${encodeURIComponent(address)}&exact=true`)).json as Json[];
+    expect(user).toMatchObject({ username: `${alias}.${providerId}`, email: address, emailVerified: true, firstName: "Vera", lastName: "Novak" });
+    expect(user?.["requiredActions"]).toEqual([]);
+    expect(await linksOf(user?.["id"] as string)).toEqual([alias]);
+  });
+
+  it("gives a person their own account although somebody else holds the name the provider knows them by", async () => {
+    // Without the mapper the new account would take the provider's name for the person, and the first login would
+    // stop at "Account already exists" for the account of whoever signed up under that name.
+    const name = `mojca-${randomUUID().slice(0, 8)}`;
+    const squatter = await createUser(await masterToken(), name);
+    const providerId = await providerUser(name, `real-${name}@example.com`);
+
+    const back = await loginAtProvider(browser(), name);
+    expect(back.status).toBe(302);
+    expect(back.location).toMatch(/^http:\/\/localhost:5173\/auth\/callback\?.*code=/);
+    const [user] = (await api(await masterToken(), "GET", `/users?email=${encodeURIComponent(`real-${name}@example.com`)}&exact=true`)).json as Json[];
+    expect(user?.["username"]).toBe(`${alias}.${providerId}`);
+    expect(user?.["id"]).not.toBe(squatter);
+    expect(await linksOf(squatter)).toEqual([]);
+  });
+
+  it("links an account that exists only after that account's password, and never offers to edit the profile", async () => {
+    const name = `lena-${randomUUID().slice(0, 8)}`;
+    const userId = await createUser(await masterToken(), name);
+    // The provider vouches for the same address under a name of its own.
+    await providerUser(`provider-${name}`, `${name}@example.com`);
+
+    const open = browser();
+    const exists = await loginAtProvider(open, `provider-${name}`);
+    expect(exists.status).toBe(200);
+    expect(exists.html).toContain("Account already exists");
+    // Keycloak's own flow has a second button here, which opens the profile with the address editable.
+    expect([...exists.html.matchAll(/name="submitAction"[^>]*value="([^"]+)"/g)].map(([, value]) => value)).toEqual(["linkAccount"]);
+    expect(await linksOf(userId)).toEqual([]);
+
+    const passwordPage = await follow(open, await open(formAction(exists.html), { submitAction: "linkAccount" }));
+    expect(passwordPage.html).toMatch(/name="password"/);
+    expect(passwordPage.html).toContain("/login-actions/reset-credentials");
+    const wrong = await open(formAction(passwordPage.html), { username: name, password: "Not-the-password-1" });
+    expect(wrong.status).toBe(200);
+    expect(wrong.html).toContain("Invalid username or password.");
+    expect(await linksOf(userId)).toEqual([]);
+
+    const back = await follow(open, await open(formAction(wrong.html), { username: name, password: "Integration-test-1" }));
+    expect(back.status).toBe(302);
+    expect(await linksOf(userId)).toEqual([alias]);
+    // One account still, and the provider's login now opens it.
+    expect((await api(await masterToken(), "GET", `/users?email=${encodeURIComponent(`${name}@example.com`)}&exact=true`)).json).toHaveLength(1);
+    const code = new URL(back.location ?? REDIRECT_URI).searchParams.get("code") ?? "";
+    const token = await tokenFor("chance", { grant_type: "authorization_code", client_id: clientId, code, redirect_uri: REDIRECT_URI });
+    expect(claims(token)["sub"]).toBe(userId);
+  });
+
+  it("asks an account that has a one-time code for it after the password, and links only then", async () => {
+    const name = `tina-${randomUUID().slice(0, 8)}`;
+    const otpSecret = "integration-test-otp"; // hooks:allow local test value
+    const userId = await createUser(await masterToken(), name, { otpSecret });
+
+    const open = browser();
+    const passwordPage = await upToThePassword(open, name);
+    const codePage = await follow(open, await open(formAction(passwordPage.html), { username: name, password: "Integration-test-1" }));
+    expect(codePage.status).toBe(200);
+    expect(codePage.html).toMatch(/name="otp"/);
+    expect(await linksOf(userId)).toEqual([]);
+    const wrong = await open(formAction(codePage.html), { otp: "000000" });
+    expect(wrong.html).toContain("Invalid authenticator code.");
+    expect(await linksOf(userId)).toEqual([]);
+
+    const back = await follow(open, await open(formAction(wrong.html), { otp: oneTimeCode(otpSecret) }));
+    expect(back.status).toBe(302);
+    expect(back.location).toMatch(/^http:\/\/localhost:5173\/auth\/callback\?.*code=/);
+    expect(await linksOf(userId)).toEqual([alias]);
+  });
+
+  it("links the account whose password is given: another account typed on that page is linked, the one found is not", async () => {
+    // The user name on the password page can be changed. Nobody gets into an account that way without its password.
+    const admin = await masterToken();
+    const found = `found-${randomUUID().slice(0, 8)}`;
+    const foundId = await createUser(admin, found);
+    const other = `other-${randomUUID().slice(0, 8)}`;
+    const otherId = await createUser(admin, other, { password: "Another-account-12" });
+
+    const open = browser();
+    const passwordPage = await upToThePassword(open, found);
+    expect(passwordPage.html).toMatch(new RegExp(`name="username"[^>]*value="${found}"`));
+    const refused = await open(formAction(passwordPage.html), { username: found, password: "Another-account-12" });
+    expect(refused.html).toContain("Invalid username or password.");
+    const back = await follow(open, await open(formAction(refused.html), { username: other, password: "Another-account-12" }));
+    expect(back.status).toBe(302);
+    expect(await linksOf(foundId)).toEqual([]);
+    expect(await linksOf(otherId)).toEqual([alias]);
+  });
+});
+
+describe("a user's own e-mail address", () => {
+  const PASSWORD = "Integration-test-1";
+  const userOf = async (userId: string): Promise<Json> => (await api(await masterToken(), "GET", `/users/${userId}`)).json as Json;
+
+  it("is not changed by mail: the new address gets a text without a link, and the link would live a second", async () => {
+    const realm = (await api(await masterToken(), "GET", "")).json as Json;
+    expect(realm["attributes"]).toMatchObject({ "actionTokenGeneratedByUserLifespan.update-email": "1" });
+    expect(realm["internationalizationEnabled"]).toBe(false);
+
+    const name = `mila-${randomUUID().slice(0, 8)}`;
+    const userId = await createUser(await masterToken(), name);
+    const clientId = `it-${name}`;
+    await browserClient(clientId);
+
+    // What the account console starts when a user wants another address.
+    const open = browser();
+    const form = await signIn(open, authorizeUrl(clientId, { kc_action: "UPDATE_EMAIL" }), name, PASSWORD);
+    expect(form.html).toMatch(/<input[^>]*name="email"/);
+    const wanted = `wanted-${name}@example.com`;
+    expect((await follow(open, await open(formAction(form.html), { email: wanted }))).status).toBe(200);
+
+    const { text, html } = await mailedText(wanted);
+    for (const part of [text, html]) {
+      expect(part).toContain(EMAIL_CHANGE_WARNING);
+      expect(part).not.toContain("/login-actions/action-token");
+    }
+    expect(await userOf(userId)).toMatchObject({ email: `${name}@example.com`, emailVerified: true });
+  });
+
+  it("holds whoever asked for a change at the next login until they enter their current address", async () => {
+    const name = `nika-${randomUUID().slice(0, 8)}`;
+    const userId = await createUser(await masterToken(), name);
+    const clientId = `it-${name}`;
+    await browserClient(clientId);
+    const asking = browser();
+    const form = await signIn(asking, authorizeUrl(clientId, { kc_action: "UPDATE_EMAIL" }), name, PASSWORD);
+    await follow(asking, await asking(formAction(form.html), { email: `wanted-${name}@example.com` }));
+    // Keycloak remembers the address asked for and wants the change finished, which the mail without a link cannot do.
+    expect((await userOf(userId))["attributes"]).toEqual({ "kc.email.pending": [`wanted-${name}@example.com`] });
+
+    const later = browser();
+    const held = await signIn(later, authorizeUrl(clientId), name, PASSWORD);
+    expect(held.status).toBe(200);
+    expect(held.html).toMatch(/<input[^>]*name="email"/);
+    const through = await follow(later, await later(formAction(held.html), { email: `${name}@example.com` }));
+    expect(through.status).toBe(302);
+    expect(through.location).toMatch(/^http:\/\/localhost:5173\/auth\/callback\?.*code=/);
+    const user = await userOf(userId);
+    expect(user).toMatchObject({ email: `${name}@example.com`, emailVerified: true, requiredActions: [] });
+    expect(user["attributes"] ?? {}).toEqual({});
   });
 });
 
