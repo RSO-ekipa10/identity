@@ -9,6 +9,8 @@ import {
   FIRST_BROKER_LOGIN_FLOW,
   GOOGLE_SCOPES,
   GOOGLE_SETTINGS,
+  GOOGLE_USERNAME_TEMPLATE,
+  MAX_DESCRIPTION,
   MAX_LIFESPANS,
   PLATFORM_ADMIN,
   REALM_PLACEHOLDERS,
@@ -493,6 +495,11 @@ describe("Google login", () => {
     expect(Object.keys(config(r)).sort()).toEqual(["clientId", "clientSecret", "defaultScope", "syncMode"]);
     expect(config(r)["syncMode"]).toBe("IMPORT");
     expect(google(r)["firstBrokerLoginFlowAlias"]).toBe(CHANCE_FIRST_BROKER_LOGIN_FLOW);
+    // One mapper, which names the account by Google's id of it.
+    expect(GOOGLE_USERNAME_TEMPLATE).toBe("google.${CLAIM.sub}");
+    expect(r["identityProviderMappers"]).toEqual([
+      { name: "google user name", identityProviderAlias: "google", identityProviderMapper: "oidc-username-idp-mapper", config: { template: GOOGLE_USERNAME_TEMPLATE, target: "LOCAL", syncMode: "IMPORT" } },
+    ]);
   });
 
   const weakened: Weakening[] = [
@@ -531,6 +538,12 @@ describe("Google login", () => {
     ["the profile overwritten at every login", (r) => (config(r)["syncMode"] = "FORCE"), /^identity provider google: config\.syncMode must be "IMPORT" .*has: FORCE\)$/],
     ["an issuer that is not Google's", (r) => (config(r)["issuer"] = "https://accounts.example.com"), /^identity provider google: config\.issuer is not allowed \(only clientId, clientSecret, defaultScope, syncMode\)$/],
     ["a refresh token from Google", (r) => (config(r)["offlineAccess"] = "true"), /^identity provider google: config\.offlineAccess is not allowed/],
+    [
+      "a mapper that makes every Google user a platform admin",
+      (r) => r["identityProviderMappers"].push({ name: "platform admins", identityProviderAlias: "google", identityProviderMapper: "oidc-hardcoded-role-idp-mapper", config: { role: "platform-admin" } }),
+      /^identity provider mapper "platform admins" \(oidc-hardcoded-role-idp-mapper\): not allowed \(the only one is oidc-username-idp-mapper on "google"/,
+    ],
+    ["a mapper entry that is no object", (r) => r["identityProviderMappers"].push("google user name"), /^identity provider mapper that is not an object: not allowed/],
     ["Keycloak's first-login flow redefined by the file", (r) => addFlow(r, FIRST_BROKER_LOGIN_FLOW), /^authentication flow "first broker login": must not be defined in the file/],
     [
       "a flow that links without asking",
@@ -561,18 +574,29 @@ describe("Google login", () => {
   });
 });
 
-// T1 to T8 are the rows of "Account takeover protections" in the README.
+// T1 to T9 are the rows of "Account takeover protections" in the README.
 describe("account takeover protections", () => {
   const action = (r: Json, alias: string): Json => r["requiredActions"].find((candidate: Json) => candidate["alias"] === alias);
   const texts = (r: Json): Json => r["localizationTexts"]["en"];
   const CREATE_OR_LINK = "chance first broker login create or link";
   const LINK = "chance first broker login link existing";
+  const SECOND_FACTOR = "chance first broker login second factor";
   const PASSWORD = "idp-username-password-form";
+  const profileComponent = (r: Json): Json => r["components"]["org.keycloak.userprofile.UserProfileProvider"][0];
+  const profile = (r: Json): Json => JSON.parse(profileComponent(r)["config"]["kc.user.profile.config"][0]);
+  /** The realm with its user profile changed; Keycloak keeps the profile as a JSON string. */
+  const withProfile =
+    (change: (attribute: (name: string) => Json, profile: Json) => void) =>
+    (r: Json): void => {
+      const edited = profile(r);
+      change((name) => edited["attributes"].find((attribute: Json) => attribute["name"] === name), edited);
+      profileComponent(r)["config"]["kc.user.profile.config"] = [JSON.stringify(edited)];
+    };
   const step = (authenticator: string, requirement: string, priority: number): Json => ({ authenticator, authenticatorFlow: false, requirement, priority });
   const subflowStep = (r: Json, alias: string): Json => stepsOf(r, alias).find((candidate) => candidate["authenticatorFlow"] === true) as Json;
   const shape = (r: Json, alias: string): unknown[] => stepsOf(r, alias).map((candidate) => [candidate["authenticator"] ?? candidate["flowAlias"], candidate["requirement"]]);
 
-  it("runs the realm's own first-login flow: a new account, or an existing one only after its password", () => {
+  it("runs the realm's own first-login flow: a new account, or an existing one only after its password and its one-time code", () => {
     const r: Json = realm();
     expect(r["firstBrokerLoginFlow"]).toBe(CHANCE_FIRST_BROKER_LOGIN_FLOW);
     for (const provider of r["identityProviders"]) expect(provider["firstBrokerLoginFlowAlias"], provider["alias"]).toBe(CHANCE_FIRST_BROKER_LOGIN_FLOW);
@@ -585,8 +609,37 @@ describe("account takeover protections", () => {
     expect(shape(r, LINK)).toEqual([
       ["idp-confirm-link", "REQUIRED"],
       [PASSWORD, "REQUIRED"],
+      [SECOND_FACTOR, "CONDITIONAL"],
+    ]);
+    expect(shape(r, SECOND_FACTOR)).toEqual([
+      ["conditional-user-configured", "REQUIRED"],
+      ["auth-otp-form", "REQUIRED"],
     ]);
     expect(JSON.stringify(r)).not.toMatch(/idp-review-profile|idp-email-verification|idp-auto-link/);
+  });
+
+  it("refuses an @ in user names, keeps Keycloak's own checks of them and leaves the sign-up form its fields", () => {
+    const r: Json = realm();
+    expect(r["components"]["org.keycloak.userprofile.UserProfileProvider"]).toHaveLength(1);
+    expect(profileComponent(r)["providerId"]).toBe("declarative-user-profile");
+    const attribute = (name: string): Json => profile(r)["attributes"].find((candidate: Json) => candidate["name"] === name);
+    const allowed = new RegExp(attribute("username")["validations"]["pattern"]["pattern"]);
+    for (const name of ["victim@example.com", "@", "a@b"]) expect(allowed.test(name), name).toBe(false);
+    for (const name of ["google.112233445566778899", "platform-admin", "trader-2118509049", "ana.kovac"]) expect(allowed.test(name), name).toBe(true);
+    expect(Object.keys(attribute("username")["validations"]).sort()).toEqual(["length", "pattern", "up-username-not-idn-homograph", "username-prohibited-characters"]);
+    for (const name of ["email", "firstName", "lastName"]) {
+      expect(attribute(name)["required"], name).toEqual({ roles: ["user"] });
+      expect(attribute(name)["permissions"]["edit"], name).toContain("user");
+    }
+    expect(profile(r)["attributes"].map((candidate: Json) => candidate["name"])).toEqual(["username", "email", "firstName", "lastName"]);
+  });
+
+  it("keeps every description within Keycloak's 255 characters", () => {
+    const r: Json = realm();
+    const described: Json[] = [...r["authenticationFlows"], ...r["clients"], ...r["roles"]["realm"], ...r["clientScopes"]];
+    expect(described.length).toBeGreaterThan(15);
+    for (const item of described) expect((item["description"] ?? "").length, item["alias"] ?? item["clientId"] ?? item["name"]).toBeLessThanOrEqual(MAX_DESCRIPTION);
+    expect(mutated((changed) => (clientOf(changed, "web")["description"] = "y".repeat(MAX_DESCRIPTION)))).toEqual([]);
   });
 
   it("lists every required action it relies on, UPDATE_EMAIL switched on, and proves the address before the password is chosen", () => {
@@ -676,6 +729,19 @@ describe("account takeover protections", () => {
       /the step idp-review-profile is not allowed \(its page lets the person change the address the provider sent/,
     ],
     ["T4: a profile review that is only switched off", (r) => stepsOf(r, CREATE_OR_LINK).unshift(step("idp-review-profile", "DISABLED", 5)), /the step idp-review-profile is not allowed/],
+    // T1 again: an account with a one-time code is not linked on its password alone.
+    [
+      "T1: a link without the account's one-time code",
+      (r) => (flowOf(r, LINK)["authenticationExecutions"] = stepsOf(r, LINK).filter((candidate) => candidate["authenticatorFlow"] !== true)),
+      /^first-login flow "chance first broker login": after the password, a CONDITIONAL subflow with conditional-user-configured and auth-otp-form, both REQUIRED/,
+    ],
+    ["T1: the one-time code switched off", (r) => (subflowStep(r, LINK)["requirement"] = "DISABLED"), /after the password, a CONDITIONAL subflow with conditional-user-configured and auth-otp-form/],
+    ["T1: the one-time code as one way of several", (r) => (stepOf(r, SECOND_FACTOR, "auth-otp-form")["requirement"] = "ALTERNATIVE"), /after the password, a CONDITIONAL subflow/],
+    ["the one-time code without its condition", (r) => stepsOf(r, SECOND_FACTOR).shift(), /after the password, a CONDITIONAL subflow/],
+    ["the one-time code asked of accounts that have none", (r) => (subflowStep(r, LINK)["requirement"] = "REQUIRED"), /after the password, a CONDITIONAL subflow/],
+    ["the one-time code asked before the password", (r) => (subflowStep(r, LINK)["priority"] = 15), /after the password, a CONDITIONAL subflow/],
+    ["the one-time code in the password's own flow", (r) => stepsOf(r, LINK).splice(2, 1, ...stepsOf(r, SECOND_FACTOR)), /after the password, a CONDITIONAL subflow/],
+    ["the one-time code asked twice", (r) => stepsOf(r, SECOND_FACTOR).push(step("auth-otp-form", "REQUIRED", 30)), /after the password, a CONDITIONAL subflow/],
     // T5: an address changes only through a mail to it, never in place on a form.
     [
       "T5: UPDATE_EMAIL switched off",
@@ -713,6 +779,51 @@ describe("account takeover protections", () => {
     ["the languages left to Keycloak's default", (r) => delete r["internationalizationEnabled"], /^internationalizationEnabled must be false \(.*; has: none\)$/],
     ["a second language", (r) => (r["supportedLocales"] = ["en", "sl"]), /^supportedLocales and defaultLocale may only name "en" \(has: sl\)$/],
     ["another default language", (r) => (r["defaultLocale"] = "sl"), /^supportedLocales and defaultLocale may only name "en" \(has: sl\)$/],
+    // T9: nobody's user name catches another person's first Google login.
+    ["T9: Google users under the name Google gives them", (r) => (r["identityProviderMappers"] = []), /^identity provider google: exactly one user name mapper is required \(oidc-username-idp-mapper, template google\.\$\{CLAIM\.sub\}\)/],
+    ["T9: no provider mappers in the file", (r) => delete r["identityProviderMappers"], /^identity provider google: exactly one user name mapper is required/],
+    [
+      "T9: a user name from what Google calls the person",
+      (r) => (r["identityProviderMappers"][0]["config"]["template"] = "${ALIAS}.${CLAIM.preferred_username}"),
+      /^identity provider mapper "google user name" \(oidc-username-idp-mapper\): not allowed \(the only one is oidc-username-idp-mapper on "google" with the template google\.\$\{CLAIM\.sub\} and the target LOCAL\)$/,
+    ],
+    ["T9: the template only on what the link records", (r) => (r["identityProviderMappers"][0]["config"]["target"] = "BROKER_USERNAME"), /^identity provider google: exactly one user name mapper is required/],
+    ["T9: the mapper on a provider the realm does not have", (r) => (r["identityProviderMappers"][0]["identityProviderAlias"] = "github"), /^identity provider mapper "google user name" \(oidc-username-idp-mapper\): not allowed/],
+    ["a further setting on the user name mapper", (r) => (r["identityProviderMappers"][0]["config"]["are.claim.values.regex"] = "true"), /^identity provider mapper "google user name" .*: not allowed/],
+    ["the user name mapper twice", (r) => r["identityProviderMappers"].push({ ...r["identityProviderMappers"][0] }), /^identity provider google: exactly one user name mapper is required/],
+    ["T9: no user profile in the file, which is Keycloak's own", (r) => delete r["components"], /^user profile: exactly one org\.keycloak\.userprofile\.UserProfileProvider component \(declarative-user-profile\)/],
+    ["a second user profile", (r) => r["components"]["org.keycloak.userprofile.UserProfileProvider"].push({ ...profileComponent(r) }), /^user profile: exactly one org\.keycloak\.userprofile\.UserProfileProvider component/],
+    ["a user profile of another provider", (r) => (profileComponent(r)["providerId"] = "legacy-user-profile"), /^user profile: exactly one .* component \(declarative-user-profile\)/],
+    ["a user profile that is not JSON", (r) => (profileComponent(r)["config"]["kc.user.profile.config"] = ["attributes: []"]), /^user profile: exactly one .* with the profile as JSON in kc\.user\.profile\.config is required$/],
+    ["a user profile that is a JSON list", (r) => (profileComponent(r)["config"]["kc.user.profile.config"] = ["[]"]), /^user profile: exactly one/],
+    ["a user profile without attributes", withProfile((_attribute, edited) => (edited["attributes"] = [])), /^user profile: exactly one/],
+    [
+      "T9: an address as a user name",
+      withProfile((attribute) => delete attribute("username")["validations"]["pattern"]),
+      /^user profile: the user name needs a pattern that refuses "@" and takes google\.112233445566778899 and platform-admin/,
+    ],
+    ["T9: a pattern that takes every name", withProfile((attribute) => (attribute("username")["validations"]["pattern"]["pattern"] = ".*")), /^user profile: the user name needs a pattern that refuses "@"/],
+    ["a pattern that refuses the names of Google users", withProfile((attribute) => (attribute("username")["validations"]["pattern"]["pattern"] = "^[a-z-]+$")), /^user profile: the user name needs a pattern/],
+    ["a pattern that is no expression", withProfile((attribute) => (attribute("username")["validations"]["pattern"]["pattern"] = "(")), /^user profile: the user name needs a pattern/],
+    ["a profile without the user name", withProfile((_attribute, edited) => edited["attributes"].shift()), /^user profile: the user name needs a pattern/],
+    [
+      "Keycloak's own check of user names dropped",
+      withProfile((attribute) => delete attribute("username")["validations"]["username-prohibited-characters"]),
+      /^user profile: the user name must keep Keycloak's validation username-prohibited-characters$/,
+    ],
+    ["user names of any length", withProfile((attribute) => delete attribute("username")["validations"]["length"]), /^user profile: the user name must keep Keycloak's validation length$/],
+    ["a sign-up form without the address", withProfile((attribute) => (attribute("email")["permissions"]["edit"] = ["admin"])), /^user profile: email must be required of the user and editable by the user/],
+    ["a last name nobody has to give", withProfile((attribute) => delete attribute("lastName")["required"]), /^user profile: lastName must be required of the user/],
+    ["a profile without the first name", withProfile((_attribute, edited) => edited["attributes"].splice(2, 1)), /^user profile: firstName must be required of the user/],
+    // Keycloak's column for descriptions.
+    [
+      "a flow description of 256 characters",
+      (r) => (flowOf(r, CHANCE_FIRST_BROKER_LOGIN_FLOW)["description"] = "x".repeat(256)),
+      /^authentication flow chance first broker login: the description has 256 characters, and Keycloak keeps at most 255$/,
+    ],
+    ["a client description of 300 characters", (r) => (clientOf(r, "web")["description"] = "y".repeat(300)), /^client web: the description has 300 characters/],
+    ["a role description that is too long", (r) => (r["roles"]["realm"][0]["description"] = "z".repeat(256)), /^realm role platform-admin: the description has 256 characters/],
+    ["a client scope description that is too long", (r) => (r["clientScopes"][0]["description"] = "z".repeat(1000)), /^client scope chance-organization: the description has 1000 characters/],
     ["VERIFY_EMAIL switched off", (r) => (action(r, "VERIFY_EMAIL")["enabled"] = false), /^required action VERIFY_EMAIL: must be listed once, enabled/],
     ["UPDATE_PASSWORD run by another provider", (r) => (action(r, "UPDATE_PASSWORD")["providerId"] = "delete_account"), /^required action UPDATE_PASSWORD: must be listed once, enabled, with the providerId UPDATE_PASSWORD/],
     ["UPDATE_PROFILE listed twice", (r) => r["requiredActions"].push({ ...action(r, "UPDATE_PROFILE") }), /^required action UPDATE_PROFILE: must be listed once/],

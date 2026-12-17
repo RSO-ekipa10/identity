@@ -91,13 +91,13 @@ const AUTO_LINK_STEP = "idp-auto-link";
 /**
  * The realm's own first-login flow, for Google and as the realm's default for a provider added later. A new address
  * and user name get a new account (idp-create-user-if-unique); otherwise the person confirms the link
- * (idp-confirm-link) and signs in with the existing account's password (idp-username-password-form). Whoever does not
- * know it uses "Forgot Password?" on that page: the reset mail goes to the account's address, and the new password
- * replaces the old one.
+ * (idp-confirm-link) and signs in with the existing account's password (idp-username-password-form), then with its
+ * one-time code when it has one. Whoever does not know the password uses "Forgot Password?" on that page: the reset
+ * mail goes to the account's address, and the new password replaces the old one.
  */
 export const CHANCE_FIRST_BROKER_LOGIN_FLOW = "chance first broker login";
 /** The only steps of that flow; another one needs a rule of its own here first. */
-const FIRST_BROKER_LOGIN_STEPS = ["idp-create-user-if-unique", "idp-confirm-link", "idp-username-password-form"];
+const FIRST_BROKER_LOGIN_STEPS = ["idp-create-user-if-unique", "idp-confirm-link", "idp-username-password-form", "conditional-user-configured", "auth-otp-form"];
 /** Steps of Keycloak that would undo the flow, each with what it does. */
 const FORBIDDEN_BROKER_STEPS: Readonly<Record<string, string>> = {
   "idp-review-profile": "its page lets the person change the address the provider sent, so the new account could carry somebody else's",
@@ -106,6 +106,22 @@ const FORBIDDEN_BROKER_STEPS: Readonly<Record<string, string>> = {
   "idp-detect-existing-broker-user": "it takes the existing account without any proof",
   "idp-confirm-override-link": "it replaces the provider login the account is linked to",
 };
+
+/**
+ * A Google user's name here is "google." and Google's id of the account, set by the provider's only mapper. Keycloak
+ * looks for an existing account by the address and then by the user name the new one would get, which by default is
+ * what the provider calls the person: somebody who signed up under that name would catch the person's first Google
+ * login at "Account already exists". An address as a user name would do the same, so the user profile refuses "@".
+ */
+export const GOOGLE_USERNAME_TEMPLATE = "google.${CLAIM.sub}";
+const USERNAME_MAPPER = "oidc-username-idp-mapper";
+const USERNAME_MAPPER_KEYS = ["template", "target", "syncMode"];
+const USER_PROFILE_PROVIDER = "org.keycloak.userprofile.UserProfileProvider";
+/** Names the user name pattern has to take, and one it has to refuse. */
+const USERNAMES = { allowed: ["google.112233445566778899", "platform-admin"], refused: "somebody@example.com" };
+
+/** Keycloak keeps the description of a flow, a client, a role and a client scope in a column of this many characters. */
+export const MAX_DESCRIPTION = 255;
 
 /**
  * Sign-up runs the realm's own flow, so the file states every step of it. With verifyEmail on, Keycloak's password
@@ -682,6 +698,78 @@ function checkLocales(realm: Realm, problems: string[]): void {
   if (others.length > 0) problems.push(`supportedLocales and defaultLocale may only name "en" (has: ${others.join(", ")})`);
 }
 
+/** The profile a component holds: Keycloak keeps it as one JSON string in the component's config. */
+function userProfileIn(realm: Realm): Record<string, unknown>[] | undefined {
+  const components = isRecord(realm["components"]) ? list(realm["components"][USER_PROFILE_PROVIDER]).filter(isRecord) : [];
+  const [component, ...more] = components;
+  if (!component || more.length > 0 || component["providerId"] !== "declarative-user-profile") return undefined;
+  const [text] = isRecord(component["config"]) ? strings(component["config"]["kc.user.profile.config"]) : [];
+  try {
+    const profile: unknown = JSON.parse(text ?? "");
+    return isRecord(profile) ? list(profile["attributes"]).filter(isRecord) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The user profile is Keycloak's default with one more rule: no "@" in a user name. A realm file that holds a profile
+ * replaces the default, so the file keeps Keycloak's own checks of the user name, and the address and the name stay
+ * required and open to the user: the sign-up form is where they are typed.
+ */
+function checkUserProfile(realm: Realm, problems: string[]): void {
+  const where = "user profile";
+  const attributes = userProfileIn(realm);
+  if (!attributes || attributes.length === 0) {
+    problems.push(`${where}: exactly one ${USER_PROFILE_PROVIDER} component (declarative-user-profile) with the profile as JSON in kc.user.profile.config is required`);
+    return;
+  }
+  const attribute = (name: string) => attributes.find((candidate) => candidate["name"] === name);
+  const username = attribute("username");
+  const validations = isRecord(username?.["validations"]) ? username["validations"] : {};
+  const pattern = isRecord(validations["pattern"]) ? validations["pattern"]["pattern"] : undefined;
+  const keepsOutAt = (): boolean => {
+    try {
+      const allowed = new RegExp(typeof pattern === "string" ? pattern : "$^");
+      return !allowed.test(USERNAMES.refused) && USERNAMES.allowed.every((name) => allowed.test(name));
+    } catch {
+      return false;
+    }
+  };
+  if (!keepsOutAt()) {
+    problems.push(`${where}: the user name needs a pattern that refuses "@" and takes ${USERNAMES.allowed.join(" and ")} (a user name that is somebody's address would catch that person's first Google login)`);
+  }
+  for (const validation of ["length", "username-prohibited-characters", "up-username-not-idn-homograph"]) {
+    if (!isRecord(validations[validation])) problems.push(`${where}: the user name must keep Keycloak's validation ${validation}`);
+  }
+  for (const name of ["email", "firstName", "lastName"]) {
+    const found = attribute(name);
+    const editors = isRecord(found?.["permissions"]) ? strings(found["permissions"]["edit"]) : [];
+    const requiredOf = isRecord(found?.["required"]) ? strings(found["required"]["roles"]) : [];
+    if (!editors.includes("user") || !requiredOf.includes("user")) {
+      problems.push(`${where}: ${name} must be required of the user and editable by the user (the sign-up form asks for it)`);
+    }
+  }
+}
+
+/** The database refuses a longer description ("value too long for type character varying(255)"), and with it the import. */
+function checkDescriptions(realm: Realm, problems: string[]): void {
+  const described: [kind: string, items: unknown, name: string][] = [
+    ["authentication flow", realm["authenticationFlows"], "alias"],
+    ["client", realm["clients"], "clientId"],
+    ["realm role", isRecord(realm["roles"]) ? realm["roles"]["realm"] : [], "name"],
+    ["client scope", realm["clientScopes"], "name"],
+  ];
+  for (const [kind, items, name] of described) {
+    for (const item of list(items).filter(isRecord)) {
+      const description = item["description"];
+      if (typeof description === "string" && description.length > MAX_DESCRIPTION) {
+        problems.push(`${kind} ${shown(item[name])}: the description has ${description.length} characters, and Keycloak keeps at most ${MAX_DESCRIPTION}`);
+      }
+    }
+  }
+}
+
 /**
  * Whoever signs up chooses a password and may forget it: "Forgot Password?" mails the account's address a link that
  * sets a new one, which replaces the old. The flow behind it stays Keycloak's own, whose only proof is that link.
@@ -746,6 +834,27 @@ function checkFirstBrokerLoginFlow(realm: Realm, problems: string[]): void {
   if (!inOrder) {
     problems.push(`${where}: an existing account is linked only after idp-confirm-link and then idp-username-password-form, each once and REQUIRED, in one subflow (the person confirms, then signs in with that account's password)`);
   }
+  // The code is asked in a subflow of its own, right below the password's flow and after the password.
+  const [condition, ...moreConditions] = running("conditional-user-configured");
+  const [code, ...moreCodes] = running("auth-otp-form");
+  const gate = code?.via.at(-1);
+  const afterPassword =
+    password !== undefined &&
+    condition !== undefined &&
+    code !== undefined &&
+    moreConditions.length + moreCodes.length === 0 &&
+    condition.requirement === "REQUIRED" &&
+    code.requirement === "REQUIRED" &&
+    condition.flow === code.flow &&
+    code.via.length === password.via.length + 1 &&
+    password.via.every((parent, depth) => parent === code.via[depth]) &&
+    gate?.["requirement"] === "CONDITIONAL" &&
+    typeof gate["priority"] === "number" &&
+    typeof password.priority === "number" &&
+    gate["priority"] > password.priority;
+  if (!afterPassword) {
+    problems.push(`${where}: after the password, a CONDITIONAL subflow with conditional-user-configured and auth-otp-form, both REQUIRED, asks for the account's one-time code (a provider login would otherwise get past the account's second factor)`);
+  }
 }
 
 /** Switches of the Google provider that stay off, each with what it would do when on. */
@@ -761,7 +870,8 @@ const GOOGLE_OFF: Readonly<Record<string, string>> = {
  * Google login: one provider, Google, on the login page next to the password form, with its client from the
  * environment. trustEmail makes an address that Google has verified count as verified here, so a Google user needs no
  * verification mail. The first login of a Google user runs the realm's own first-login flow; the file leaves
- * Keycloak's flow of that purpose alone, and no flow of the file links silently.
+ * Keycloak's flow of that purpose alone, and no flow of the file links silently. The provider's one mapper names its
+ * users by Google's id.
  */
 function checkGoogleLogin(realm: Realm, problems: string[]): void {
   const providers = list(realm["identityProviders"]);
@@ -810,6 +920,23 @@ function checkGoogleLogin(realm: Realm, problems: string[]): void {
   }
   for (const key of Object.keys(config).filter((name) => !GOOGLE_CONFIG_KEYS.includes(name))) {
     problems.push(`${where}: config.${key} is not allowed (only ${GOOGLE_CONFIG_KEYS.join(", ")})`);
+  }
+
+  // A provider mapper can give every Google user a role, a group or an attribute; the only one sets the user name.
+  const mappers = list(realm["identityProviderMappers"]);
+  const namesByGoogleId = (mapper: unknown): boolean => {
+    if (!isRecord(mapper) || mapper["identityProviderAlias"] !== GOOGLE_PROVIDER || mapper["identityProviderMapper"] !== USERNAME_MAPPER) return false;
+    const settings = isRecord(mapper["config"]) ? mapper["config"] : {};
+    // LOCAL names the account; BROKER_ID and BROKER_USERNAME only change what the link to Google records.
+    const local = settings["target"] === undefined || settings["target"] === "LOCAL";
+    return settings["template"] === GOOGLE_USERNAME_TEMPLATE && local && Object.keys(settings).every((key) => USERNAME_MAPPER_KEYS.includes(key));
+  };
+  for (const other of mappers.filter((mapper) => !namesByGoogleId(mapper))) {
+    const name = isRecord(other) ? `"${shown(other["name"])}" (${shown(other["identityProviderMapper"])})` : "that is not an object";
+    problems.push(`identity provider mapper ${name}: not allowed (the only one is ${USERNAME_MAPPER} on "${GOOGLE_PROVIDER}" with the template ${GOOGLE_USERNAME_TEMPLATE} and the target LOCAL)`);
+  }
+  if (mappers.filter(namesByGoogleId).length !== 1) {
+    problems.push(`${where}: exactly one user name mapper is required (${USERNAME_MAPPER}, template ${GOOGLE_USERNAME_TEMPLATE}), so that nobody's user name catches another person's first Google login`);
   }
 
   for (const flow of flowsIn(realm)) {
@@ -874,6 +1001,8 @@ export function checkRealm(realm: Realm): string[] {
   checkNoEmailChangeByMail(realm, problems);
   checkRealmAttributes(realm, problems);
   checkLocales(realm, problems);
+  checkUserProfile(realm, problems);
+  checkDescriptions(realm, problems);
   checkPasswordReset(realm, problems);
   checkFirstBrokerLoginFlow(realm, problems);
   checkGoogleLogin(realm, problems);

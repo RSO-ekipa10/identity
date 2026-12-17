@@ -41,7 +41,8 @@ get service tokens of their own without admin rights, which the other services a
 | A user's own address | Users do not change it; an admin does on request. The link of Keycloak's e-mail change works for whoever follows it, in any browser, and moves the asking account to that address as verified. So the link expires after one second (realm attribute `actionTokenGeneratedByUserLifespan.update-email` = `1`) and the mail to the new address does not carry it: the realm's text says that nothing was changed. The realm check allows only this attribute and `CreateDefaultClientScopes` (a lifetime per kind of link would override the 5 minutes above) and wants `internationalizationEnabled` off, because the realm's mail texts exist in English only |
 | Lifetimes | A login page works for 15 minutes (`accessCodeLifespanLogin` 900, Keycloak's default is 30), the page of a required action for 5 (`accessCodeLifespanUserAction` 300) and a link mailed at a user's request for 5 (`actionTokenGeneratedByUserLifespan` 300). The realm check refuses longer ones |
 | Password reset | `resetPasswordAllowed` is on: *Forgot Password?* on the login page starts Keycloak's built-in flow `reset credentials`, which mails the account's address a link through the same `smtpServer`; the password chosen there replaces the old one. The realm check requires the reset while sign-up is open and refuses any other reset flow, bound to the realm or defined in the file under Keycloak's name |
-| Google login | The identity provider `google` (Keycloak's own Google provider) puts a *Google* link on the login page next to the password form. Its client is `${GOOGLE_CLIENT_ID}` with `${GOOGLE_CLIENT_SECRET}`, its scopes are `openid email profile`, and `trustEmail` is on, so an address Google has verified counts as verified here. The profile is taken from Google at the first login only (`syncMode` `IMPORT`), and Google's tokens are not kept. A Google user's first login runs the realm's own flow `chance first broker login`, which is also the realm's `firstBrokerLoginFlow` for a provider added later: it links Google to an account that exists only after that account's password ("Google login" below). The realm check allows no second provider, no further config key, no flow of the file under the name of Keycloak's `first broker login` and no `idp-auto-link` step in any flow |
+| Google login | The identity provider `google` (Keycloak's own Google provider) puts a *Google* link on the login page next to the password form. Its client is `${GOOGLE_CLIENT_ID}` with `${GOOGLE_CLIENT_SECRET}`, its scopes are `openid email profile`, and `trustEmail` is on, so an address Google has verified counts as verified here. The profile is taken from Google at the first login only (`syncMode` `IMPORT`), and Google's tokens are not kept. A Google user's first login runs the realm's own flow `chance first broker login`, which is also the realm's `firstBrokerLoginFlow` for a provider added later: it links Google to an account that exists only after that account's password and, if it has one, its one-time code ("Google login" below). The realm check allows no second provider, no further config key, no flow of the file under the name of Keycloak's `first broker login`, no `idp-auto-link` step in any flow and no provider mapper but the one of the next row |
+| User names | A Google user is named `google.<Google's id of the account>` by the provider's only mapper (`oidc-username-idp-mapper`, template `google.${CLAIM.sub}`, target `LOCAL`), never by what Google calls the person. The user profile is Keycloak's default with one more rule, a pattern that refuses `@` in a user name; the address signs a user in as well (`loginWithEmailAllowed`). So nobody's user name is the name or the address a later Google login of somebody else would look for. The realm check wants the mapper, the pattern, Keycloak's own validations of the user name, and the address and the names required and editable on the sign-up form |
 | Security | TLS required for external requests, brute-force protection, passwords of at least 12 characters, access tokens valid for 5 minutes, refresh tokens used once |
 
 The realm check accepts no client beyond the ones in this table: one nobody reviewed could hold any flow, scope or
@@ -93,18 +94,20 @@ and shows the link there, and the password follows on the second page. The link 
 `/realms/chance/broker/google/login`, Keycloak sends the browser on to Google with the client id and the scopes, and
 Google sends it back to `/realms/chance/broker/google/endpoint`.
 
-- **A new address.** The first Google login creates the account with Google's address, first name and last name.
-  Because `trustEmail` is on, the account's `email_verified` is what Google says about the address, so an address
-  Google has verified gets no verification mail from Keycloak. The user then joins a tenant like anybody else.
+- **A new address.** The first Google login creates the account with Google's address, first name and last name,
+  under the user name `google.<Google's id of the account>`. Because `trustEmail` is on, the account's
+  `email_verified` is what Google says about the address, so an address Google has verified gets no verification mail
+  from Keycloak. The user then joins a tenant like anybody else.
 - **The address of an account that exists** (a sign-up with a password, or the platform admin). The realm's
   first-login flow `chance first broker login` makes no second account and never links by itself:
-  `idp-create-user-if-unique` finds the account by its address or user name, `idp-confirm-link` shows *Account already
-  exists* with *Add to existing account*, and the link is made only after the person signs in with **that account's
-  password** (`idp-username-password-form`). Whoever does not know it uses *Forgot Password?* on that page: the reset
-  link goes to the account's address, and the password chosen there replaces the old one. The flow has no profile
-  review, so the address Google sent cannot be edited on the way, no mailed link (`idp-email-verification` would
-  leave the account the password of whoever created it) and no `idp-auto-link`; the realm check refuses each of them
-  and any step it has no rule for.
+  `idp-create-user-if-unique` finds the account by its address, `idp-confirm-link` shows *Account already exists*
+  with *Add to existing account*, and the link is made only after the person signs in with **that account's
+  password** (`idp-username-password-form`) and, when the account has a one-time code, with the code
+  (`auth-otp-form`). Whoever does not know the password uses *Forgot Password?* on that page: the reset link goes to
+  the account's address, and the password chosen there replaces the old one. The flow has no profile review, so the
+  address Google sent cannot be edited on the way, no mailed link (`idp-email-verification` would leave the account
+  the password of whoever created it) and no `idp-auto-link`; the realm check refuses each of them and any step it
+  has no rule for.
 - **The platform admin** keeps its user name and password. Its owner may link Google to it, through the same
   confirmation and the admin's own password; from then on that Google account opens the platform admin too.
 
@@ -141,11 +144,11 @@ Whoever owns the Google Cloud project creates the client; Keycloak does not star
 The ways an account could end up in the wrong hands, what Keycloak 26.8.2 does about each by itself, and what closes
 it here. Every closing setting is a rule of the realm check with test cases that fail without it (`tests/realm.test.ts`,
 "account takeover protections" and "sign-up sets the password only after the mail link"). The integration tests play
-T1, T2 and T3 on a real Keycloak, with a second realm standing in for Google.
+T1, T2, T3, T5 and T9 on a real Keycloak, with a second realm standing in for Google.
 
 | | Way in | Keycloak by itself | Here |
 |---|---|---|---|
-| T1 | Somebody signs up with another person's address; that person later logs in with Google | Keycloak's `first broker login` finds the account by its address and links Google to it after a mailed link. The link proves the address and changes no credential, so whoever signed up keeps a way in | The realm's flow links only after the account's password. The owner gets one through *Forgot Password?* on that page, and a reset replaces the old password. Sign-up stores no password before the mailed link, so whoever signed up never had one |
+| T1 | Somebody signs up with another person's address; that person later logs in with Google | Keycloak's `first broker login` finds the account by its address and links Google to it after a mailed link. The link proves the address and changes no credential, so whoever signed up keeps a way in | The realm's flow links only after the account's password and, when it has one, its one-time code. The owner gets a password through *Forgot Password?* on that page, and a reset replaces the old one. Sign-up stores no password before the mailed link, so whoever signed up never had one |
 | T2 | The browser that signed up waits on *verify your email* while the owner follows the link elsewhere | A waiting session whose address was verified in another browser is ended, not continued | The waiting browser gets an error page, and without a password from the form it cannot log in afresh |
 | T3 | The owner follows the verification mail of an account somebody else created | The link verifies the account's address for whoever follows it. With the password on the sign-up form (`always_set_password_on_register_form`), whoever signed up then holds the password of a verified account | No password on the form: `UPDATE_PASSWORD` runs after `VERIFY_EMAIL`, so whoever follows the link chooses it. The mail says to leave the link alone for an account one did not create |
 | T4 | A person's own Google login becomes an account with another person's address | `first broker login` starts with a review page whose address field can be edited; a changed address gives a new account with that address, linked to the person's Google | No review step in the realm's flow, and with `UPDATE_EMAIL` on the later profile forms show the address read-only |
@@ -153,6 +156,7 @@ T1, T2 and T3 on a real Keycloak, with a second realm standing in for Google.
 | T6 | A provider linked from a signed-in session (account console, *Linked accounts*) | Needs a session of that account with its role `manage-account` or `manage-account-links` | Left as it is: a way to stay for whoever is in already, not a way in. Without `manage-account` no user would have an account console |
 | T7 | Google with the platform admin's address | The first-login flow finds the admin by its address | The admin's password, as for every account. *Forgot Password?* on that page mails the admin's address, so whoever reads that mailbox and holds a Google account with the address can link it |
 | T8 | A service that trusts `email_verified` | The claim is `true` once the address was verified, by the mailed link or by Google (`trustEmail`) | Unchanged: the rows above keep a verified address with its owner. The tenants service lets only a verified address create an organization |
+| T9 | Somebody signs up under the user name a person's first Google login would get, or with that person's address as the user name | `idp-create-user-if-unique` looks for an account by the address and then by the user name the new account would take from the provider; a match sends the login to *Account already exists* for an account that is not the person's | Google users are named `google.<Google's id of the account>`, and the user profile refuses `@` in a user name, so a sign-up can take neither the address nor a name somebody could guess |
 
 What stays open:
 
@@ -163,9 +167,11 @@ What stays open:
   change asked for in the account console still mails the new address, and Keycloak remembers the request: at the
   next login it holds that user on *Update email* until they enter their current address again, which drops the
   request. The page itself does not say so; the mail does.
-- A user name is free text: somebody can sign up under the name a later Google login would get, or with another
-  person's address as the user name. That person's first Google login then stops at *Account already exists* for an
-  account that is not theirs.
+- A sign-up under the exact user name `google.<id>` of a Google account, whose id whoever signs up would have to
+  know, stops that account's first Google login at *Account already exists*. It opens nothing.
+- The page that asks for the password of the account that exists lets the person type another user name: Google is
+  then linked to that other account, whose password the person has just given. The account that was found stays
+  without a link.
 - The account console lets a signed-in user link and remove providers (T6).
 
 ## Run locally
@@ -197,24 +203,29 @@ The unit tests change the realm file one setting at a time and expect the realm 
 weakened client, a secret written into the file, a password on the sign-up form, `UPDATE_EMAIL` off, a longer
 lifetime, a verification mail without its warning, a link in the mail of an e-mail change, a realm attribute nobody
 listed, a second language, the password reset off, a second identity provider, a first-login flow with a review page,
-a mailed link or no password, ...), and they run `docker-entrypoint.sh` with the settings it must refuse: a missing
-one, mail settings that would fail at the first mail, a platform admin's address that is none, a missing Google
-client.
+a mailed link, no password or no one-time code, a provider mapper that hands out a role, a user profile that takes
+`@` in a user name, a description longer than Keycloak's column, ...), and they run `docker-entrypoint.sh` with the
+settings it must refuse: a missing one, mail settings that would fail at the first mail, a platform admin's address
+that is none, a missing Google client.
 
 The integration tests start `compose.yaml` and check what the services rely on: the issuer and its signing keys,
 health and metrics on the management port only, the filled-in placeholders, what the `tenants` service account may
 and may not do (organizations, members and their role groups, nothing else) and that its token lacks the audience
 `chance`, that the tokens of `payments`, `markets`, `market-maker` and `tenants-markets` carry the audience but no
 right, and that a member's access token holds the requested organization with the member's group there, while the
-role in another organization stays out of it. They also sign a person up through Keycloak's form: the account has
-neither a verified address nor a password, the verification mail (read back from Mailpit) carries the realm's text,
-and its link, opened in a second browser, has that browser choose the password while the one that signed up is left
-with an error page. Google cannot be driven from a test, so a second realm of the same Keycloak stands in for it as
-an OpenID Connect provider that the tests add to the realm: a login through it with a new address creates a verified
-account, and one with the address of an existing account stops at *Account already exists*, refuses a wrong password
-and links only after the right one. A signed-in user who asks for another address changes nothing: the new address
-gets the realm's text without a link, and the next login lets the user through once they enter their current
-address.
+role in another organization stays out of it. They also sign a person up through Keycloak's form: a user name with
+`@` is refused, the account has neither a verified address nor a password, the verification mail (read back from
+Mailpit) carries the realm's text, and its link, opened in a second browser, has that browser choose the password
+while the one that signed up is left with an error page.
+
+Google cannot be driven from a test. The tests read the provider as it was imported (the client of `compose.yaml`,
+the masked secret, the mapper), and a second realm of the same Keycloak stands in for Google as an OpenID Connect
+provider that they add to the realm, with a user name mapper like Google's. A login through it with a new address
+creates a verified account named by the provider's id, also when somebody already holds the name the provider knows
+the person by. A login with the address of an existing account stops at *Account already exists*, refuses a wrong
+password, asks an account that has a one-time code for the code, and links only then. A signed-in user who asks for
+another address changes nothing: the new address gets the realm's text without a link, and the next login lets the
+user through once they enter their current address.
 
 ## Metrics
 
@@ -276,11 +287,13 @@ The one second of the e-mail change link is the realm attribute `actionTokenGene
 with the value `1`, among the `attributes` of the realm in the Admin REST API.
 
 **Password reset and Google login.** Console: *Realm settings → Login → Forgot password*. The first-login flow comes
-before the provider: *Authentication → Flows → Create flow* `chance first broker login` with its two subflows and
+before the provider: *Authentication → Flows → Create flow* `chance first broker login` with its three subflows and
 their steps as the realm file lists them, then *Bind flow → First broker login flow*. Then *Identity providers →
 Google* with the client id and secret, the scopes `openid email profile`, *Trust Email* on, *Store tokens* off, the
-sync mode *Import* and that flow as its *First login flow override*. The provider needs the Google client first
-("Setting up the Google client").
+sync mode *Import* and that flow as its *First login flow override*; under its *Mappers*, one of the type *Username
+Template Importer* with the template `google.${CLAIM.sub}` and the target *Local*. The provider needs the Google
+client first ("Setting up the Google client"). The user name rule: *Realm settings → User profile → username*, a
+validator *pattern* with `^[^@]+$`.
 
 ```bash
 $kcadm update realms/chance "${cfg[@]}" -s resetPasswordAllowed=true
@@ -362,7 +375,18 @@ deploy with its smoke test (Keycloak ready, the realm imported) and the rollback
   or for an existing account `idp-confirm-link` followed by `idp-email-verification` or the account's password
   (`idp-username-password-form`) with its second factor.
 - On *Account already exists* the realm's flow shows one button, *Add to existing account*; Keycloak's own flow has
-  a second one that reopens the profile review.
+  a second one that reopens the profile review. The password page after it fills in the user name of the account
+  that was found and leaves the field open: the provider is linked to the account the person signs in to there.
+- The user name mapper (`oidc-username-idp-mapper`) fills its template from the provider's token (`${CLAIM.sub}`) and
+  the provider's alias (`${ALIAS}`). Its target `LOCAL` names the account here; `BROKER_ID` and `BROKER_USERNAME`
+  change only what the link to the provider records, which is why the realm check takes no other target.
+- The user profile in a realm file is a component of the type `org.keycloak.userprofile.UserProfileProvider`
+  (`declarative-user-profile`) whose config `kc.user.profile.config` holds the whole profile as one JSON string. It
+  replaces Keycloak's default, so the file repeats the default (`GET /admin/realms/chance/users/profile` on a realm
+  without one prints it) and adds the pattern.
+- Keycloak keeps the description of a flow, a client, a realm role and a client scope in a column of 255 characters.
+  A longer one fails in the database (`value too long for type character varying(255)`): the Admin REST API answers
+  500, and an import does not get through. The realm check counts them.
 - `trustEmail`: a new Google user's `emailVerified` is Google's `email_verified` claim. With `syncMode` `IMPORT` that
   happens once, when the account is created; `FORCE` would repeat it, and take the address from Google, at every login.
 - The login page lists the providers that belong to no organization as links `social-<alias>`, on the first page in

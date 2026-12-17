@@ -1,9 +1,9 @@
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { DockerComposeEnvironment, Wait } from "testcontainers";
 import type { StartedDockerComposeEnvironment } from "testcontainers";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { EMAIL_CHANGE_WARNING, VERIFICATION_MAIL_WARNING } from "../../src/realm-check.js";
+import { EMAIL_CHANGE_WARNING, GOOGLE_USERNAME_TEMPLATE, VERIFICATION_MAIL_WARNING } from "../../src/realm-check.js";
 
 // Starts compose.yaml (the image built from the Dockerfile, with its database and the mail catcher) and checks what
 // the services rely on.
@@ -61,7 +61,9 @@ async function api(token: string, method: string, path: string, body?: unknown) 
 const claims = (jwt: string): Json => JSON.parse(Buffer.from(jwt.split(".")[1] ?? "", "base64url").toString("utf8")) as Json;
 
 /** A verified user with a password; returns its id. */
-async function createUser(admin: string, username: string): Promise<string> {
+async function createUser(admin: string, username: string, more: { password?: string; otpSecret?: string } = {}): Promise<string> {
+  // A one-time code as an authenticator app would hold it: Keycloak's defaults, the secret as plain text.
+  const otp = { type: "otp", secretData: JSON.stringify({ value: more.otpSecret }), credentialData: JSON.stringify({ subType: "totp", digits: 6, period: 30, algorithm: "HmacSHA1" }) };
   const created = await api(admin, "POST", "/users", {
     username,
     email: `${username}@example.com`,
@@ -69,10 +71,19 @@ async function createUser(admin: string, username: string): Promise<string> {
     lastName: "User",
     enabled: true,
     emailVerified: true,
-    credentials: [{ type: "password", value: "Integration-test-1", temporary: false }],
+    credentials: [{ type: "password", value: more.password ?? "Integration-test-1", temporary: false }, ...(more.otpSecret === undefined ? [] : [otp])],
   });
   expect(created.status).toBe(201);
   return created.location?.split("/").at(-1) ?? "";
+}
+
+/** The code an authenticator app shows for that secret now (RFC 6238: SHA-1, six digits, 30 seconds). */
+function oneTimeCode(secret: string): string {
+  const counter = Buffer.alloc(8);
+  counter.writeBigUInt64BE(BigInt(Math.floor(Date.now() / 30_000)));
+  const mac = createHmac("sha1", secret).update(counter).digest();
+  const offset = (mac.at(-1) ?? 0) & 15;
+  return String((mac.readUInt32BE(offset) & 0x7fffffff) % 1_000_000).padStart(6, "0");
 }
 
 /** Creates the organization of a tenant as the tenants service does (alias = tenant id) and returns its id. */
@@ -343,6 +354,16 @@ describe("sign-up", () => {
     expect(html).not.toMatch(/id="password"/);
   });
 
+  it("refuses an @ in a user name, so nobody signs up under another person's address", async () => {
+    const open = browser();
+    const form = await signUpPage(open);
+    const name = `stranger-${randomUUID().slice(0, 8)}`;
+    const refused = await open(formAction(form.html), { username: `somebody-${name}@example.com`, email: `${name}@example.com`, firstName: "Dana", lastName: "Zupan" });
+    expect(refused.status).toBe(200);
+    expect(refused.html).toContain("A user name cannot contain @.");
+    expect((await api(await masterToken(), "GET", `/users?email=${encodeURIComponent(`${name}@example.com`)}&exact=true`)).json).toEqual([]);
+  });
+
   it("creates the account without a password and mails its address the link", async () => {
     const name = `dana-${randomUUID().slice(0, 8)}`;
     const waiting = await signUp(browser(), name);
@@ -395,15 +416,16 @@ describe("sign-up", () => {
 
 describe("a first login through an identity provider", () => {
   // Google cannot be driven from a test. A second realm of this Keycloak stands in for it, as an OpenID Connect
-  // provider added to the realm afterwards: it names no first-login flow and so runs the realm's own.
+  // provider added to the realm afterwards: it names no first-login flow and so runs the realm's own, and it gets
+  // the user name mapper Google has in the realm file.
   const id = randomUUID().slice(0, 8);
   const upstream = `upstream-${id}`;
   const alias = `stand-in-${id}`;
   const clientId = `it-provider-${id}`;
   const AT_PROVIDER = { clientSecret: "stand-in-local-secret", password: "Provider-login-1234" }; // hooks:allow local test values
 
-  /** A person as the provider knows them, with an address it has verified. */
-  const providerUser = async (username: string, email: string): Promise<void> => {
+  /** A person as the provider knows them, with an address it has verified; returns the provider's id of the person. */
+  const providerUser = async (username: string, email: string): Promise<string> => {
     const created = await api(await masterToken(), "POST", `${BASE}/admin/realms/${upstream}/users`, {
       username,
       email,
@@ -414,6 +436,15 @@ describe("a first login through an identity provider", () => {
       credentials: [{ type: "password", value: AT_PROVIDER.password, temporary: false }],
     });
     expect(created.status).toBe(201);
+    return created.location?.split("/").at(-1) ?? "";
+  };
+
+  /** A provider login for an address that an account holds: up to the page that asks for that account's password. */
+  const upToThePassword = async (open: Browser, name: string): Promise<Page> => {
+    await providerUser(`provider-${name}`, `${name}@example.com`);
+    const exists = await loginAtProvider(open, `provider-${name}`);
+    expect(exists.html).toContain("Account already exists");
+    return follow(open, await open(formAction(exists.html), { submitAction: "linkAccount" }));
   };
 
   /** Asks Keycloak for a login through the provider, signs in there and comes back as far as Keycloak goes by itself. */
@@ -452,7 +483,23 @@ describe("a first login through an identity provider", () => {
       },
     });
     expect(provider.status).toBe(201);
+    const names = { name: "user name", identityProviderAlias: alias, identityProviderMapper: "oidc-username-idp-mapper", config: { template: "${ALIAS}.${CLAIM.sub}", target: "LOCAL", syncMode: "IMPORT" } };
+    expect((await api(admin, "POST", `/identity-provider/instances/${alias}/mappers`, names)).status).toBe(201);
     await browserClient(clientId);
+  });
+
+  it("offers Google with the client of compose.yaml, its secret masked, and names Google's users by Google's id of them", async () => {
+    const admin = await masterToken();
+    expect(((await api(admin, "GET", "")).json as Json)["resetPasswordAllowed"]).toBe(true);
+    const google = (await api(admin, "GET", "/identity-provider/instances/google")).json as Json;
+    expect(google).toMatchObject({ alias: "google", providerId: "google", enabled: true, trustEmail: true, storeToken: false });
+    expect(google["hideOnLogin"]).not.toBe(true);
+    expect(google["config"]).toMatchObject({ clientId: "chance-local-placeholder.apps.googleusercontent.com", defaultScope: "openid email profile", syncMode: "IMPORT" });
+    expect(google["config"]["clientSecret"]).toBe("**********");
+    const mappers = (await api(admin, "GET", "/identity-provider/instances/google/mappers")).json as Json[];
+    expect(mappers.map((mapper) => [mapper["identityProviderMapper"], mapper["config"]])).toEqual([
+      ["oidc-username-idp-mapper", { template: GOOGLE_USERNAME_TEMPLATE, target: "LOCAL", syncMode: "IMPORT" }],
+    ]);
   });
 
   it("runs the realm's own flow, for Google and for a provider that names none", async () => {
@@ -467,21 +514,41 @@ describe("a first login through an identity provider", () => {
       [1, "chance first broker login link existing", "ALTERNATIVE"],
       [2, "idp-confirm-link", "REQUIRED"],
       [2, "idp-username-password-form", "REQUIRED"],
+      [2, "chance first broker login second factor", "CONDITIONAL"],
+      [3, "conditional-user-configured", "REQUIRED"],
+      [3, "auth-otp-form", "REQUIRED"],
     ]);
   });
 
-  it("creates an account for an address nobody holds, verified on the provider's word", async () => {
-    const address = `vera-${randomUUID().slice(0, 8)}@example.com`;
-    await providerUser(address.split("@")[0] ?? "", address);
+  it("creates an account for an address nobody holds, verified on the provider's word and named by the provider's id", async () => {
+    const name = `vera-${randomUUID().slice(0, 8)}`;
+    const address = `${name}@example.com`;
+    const providerId = await providerUser(name, address);
 
-    const back = await loginAtProvider(browser(), address.split("@")[0] ?? "");
+    const back = await loginAtProvider(browser(), name);
     expect(back.status).toBe(302);
     expect(back.location).toMatch(/^http:\/\/localhost:5173\/auth\/callback\?.*code=/);
 
     const [user] = (await api(await masterToken(), "GET", `/users?email=${encodeURIComponent(address)}&exact=true`)).json as Json[];
-    expect(user).toMatchObject({ email: address, emailVerified: true, firstName: "Vera", lastName: "Novak" });
+    expect(user).toMatchObject({ username: `${alias}.${providerId}`, email: address, emailVerified: true, firstName: "Vera", lastName: "Novak" });
     expect(user?.["requiredActions"]).toEqual([]);
     expect(await linksOf(user?.["id"] as string)).toEqual([alias]);
+  });
+
+  it("gives a person their own account although somebody else holds the name the provider knows them by", async () => {
+    // Without the mapper the new account would take the provider's name for the person, and the first login would
+    // stop at "Account already exists" for the account of whoever signed up under that name.
+    const name = `mojca-${randomUUID().slice(0, 8)}`;
+    const squatter = await createUser(await masterToken(), name);
+    const providerId = await providerUser(name, `real-${name}@example.com`);
+
+    const back = await loginAtProvider(browser(), name);
+    expect(back.status).toBe(302);
+    expect(back.location).toMatch(/^http:\/\/localhost:5173\/auth\/callback\?.*code=/);
+    const [user] = (await api(await masterToken(), "GET", `/users?email=${encodeURIComponent(`real-${name}@example.com`)}&exact=true`)).json as Json[];
+    expect(user?.["username"]).toBe(`${alias}.${providerId}`);
+    expect(user?.["id"]).not.toBe(squatter);
+    expect(await linksOf(squatter)).toEqual([]);
   });
 
   it("links an account that exists only after that account's password, and never offers to edit the profile", async () => {
@@ -514,6 +581,46 @@ describe("a first login through an identity provider", () => {
     const code = new URL(back.location ?? REDIRECT_URI).searchParams.get("code") ?? "";
     const token = await tokenFor("chance", { grant_type: "authorization_code", client_id: clientId, code, redirect_uri: REDIRECT_URI });
     expect(claims(token)["sub"]).toBe(userId);
+  });
+
+  it("asks an account that has a one-time code for it after the password, and links only then", async () => {
+    const name = `tina-${randomUUID().slice(0, 8)}`;
+    const otpSecret = "integration-test-otp"; // hooks:allow local test value
+    const userId = await createUser(await masterToken(), name, { otpSecret });
+
+    const open = browser();
+    const passwordPage = await upToThePassword(open, name);
+    const codePage = await follow(open, await open(formAction(passwordPage.html), { username: name, password: "Integration-test-1" }));
+    expect(codePage.status).toBe(200);
+    expect(codePage.html).toMatch(/name="otp"/);
+    expect(await linksOf(userId)).toEqual([]);
+    const wrong = await open(formAction(codePage.html), { otp: "000000" });
+    expect(wrong.html).toContain("Invalid authenticator code.");
+    expect(await linksOf(userId)).toEqual([]);
+
+    const back = await follow(open, await open(formAction(wrong.html), { otp: oneTimeCode(otpSecret) }));
+    expect(back.status).toBe(302);
+    expect(back.location).toMatch(/^http:\/\/localhost:5173\/auth\/callback\?.*code=/);
+    expect(await linksOf(userId)).toEqual([alias]);
+  });
+
+  it("links the account whose password is given: another account typed on that page is linked, the one found is not", async () => {
+    // The user name on the password page can be changed. Nobody gets into an account that way without its password.
+    const admin = await masterToken();
+    const found = `found-${randomUUID().slice(0, 8)}`;
+    const foundId = await createUser(admin, found);
+    const other = `other-${randomUUID().slice(0, 8)}`;
+    const otherId = await createUser(admin, other, { password: "Another-account-12" });
+
+    const open = browser();
+    const passwordPage = await upToThePassword(open, found);
+    expect(passwordPage.html).toMatch(new RegExp(`name="username"[^>]*value="${found}"`));
+    const refused = await open(formAction(passwordPage.html), { username: found, password: "Another-account-12" });
+    expect(refused.html).toContain("Invalid username or password.");
+    const back = await follow(open, await open(formAction(refused.html), { username: other, password: "Another-account-12" }));
+    expect(back.status).toBe(302);
+    expect(await linksOf(foundId)).toEqual([]);
+    expect(await linksOf(otherId)).toEqual([alias]);
   });
 });
 
