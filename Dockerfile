@@ -3,7 +3,7 @@
 # digest; Dependabot proposes the updates.
 
 # --- build: bake in the build-time options -----------------------------------------------------------------
-FROM quay.io/keycloak/keycloak:26.8.2@sha256:3879c623248408de29a5303178b5816c77e8dfef3890c361f8c0bbeaa979ba3b AS build
+FROM quay.io/keycloak/keycloak:26.8.4@sha256:2fb894a2f22d48cecaf538fa7c552e6cbd8958dbd4f39f5c2718fbdf37778b17 AS build
 # update-email is on by default in this version and named anyway, so the image keeps it whatever a later default is:
 # the realm's required action UPDATE_EMAIL, which makes a user's address read-only on the profile forms, needs it.
 ENV KC_DB=postgres \
@@ -15,7 +15,7 @@ ENV KC_DB=postgres \
 RUN /opt/keycloak/bin/kc.sh build
 
 # --- runtime -----------------------------------------------------------------------------------------------
-FROM quay.io/keycloak/keycloak:26.8.2@sha256:3879c623248408de29a5303178b5816c77e8dfef3890c361f8c0bbeaa979ba3b
+FROM quay.io/keycloak/keycloak:26.8.4@sha256:2fb894a2f22d48cecaf538fa7c552e6cbd8958dbd4f39f5c2718fbdf37778b17
 COPY --from=build /opt/keycloak/ /opt/keycloak/
 COPY --chown=1000:0 realm/chance-realm.json /opt/keycloak/data/import/chance-realm.json
 COPY --chown=1000:0 --chmod=0555 docker-entrypoint.sh /opt/keycloak/bin/docker-entrypoint.sh
