@@ -214,6 +214,8 @@ npm test                         # static checks of the realm, the entrypoint an
 npm run test:integration         # builds the image and checks the realm on a real Keycloak (needs Docker)
 ```
 
+The pipeline runs the integration tests on every pull request too.
+
 The unit tests change the realm file one setting at a time and expect the realm check to name the problem (a
 weakened client, a secret written into the file, a password on the sign-up form, `UPDATE_EMAIL` off, a longer
 lifetime, a verification mail without its warning, a link in the mail of an e-mail change, a realm attribute nobody
