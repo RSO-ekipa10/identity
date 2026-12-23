@@ -1,5 +1,5 @@
 # Runs after every deploy: Keycloak serves the imported realm "chance". The discovery document is fetched through the
-# Service, which only routes to ready Pods. A failure rolls the release back.
+# Service, which only routes to ready Pods. When it fails, the version is taken back.
 apiVersion: v1
 kind: Pod
 metadata:
@@ -10,6 +10,9 @@ metadata:
   annotations:
     helm.sh/hook: test
     helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+    # Argo CD skips Helm's test hooks, so it gets its own: after every sync, and a failure fails the sync.
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation,HookSucceeded
 spec:
   restartPolicy: Never
   automountServiceAccountToken: false
@@ -25,8 +28,9 @@ spec:
       command:
         - sh
         - -c
-        - >-
-          wget -q -T 5 -O - "http://{{ include "identity.fullname" . }}:{{ .Values.service.port }}/realms/chance/.well-known/openid-configuration" > /dev/null
+        # The network rules of a new Pod hold a moment after it starts: its first connection may be refused.
+        - for attempt in 1 2 3 4 5; do wget -q -T 5 -O /dev/null "$0" && exit 0; sleep 2; done; exit 1
+        - "http://{{ include "identity.fullname" . }}:{{ .Values.service.port }}/realms/chance/.well-known/openid-configuration"
       resources:
         requests:
           cpu: 10m

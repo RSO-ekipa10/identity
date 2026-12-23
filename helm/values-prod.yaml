@@ -13,11 +13,12 @@ env:
   # Stays empty: the real address is in the Secret identity-env (PLATFORM_ADMIN_EMAIL=<address> in IDENTITY_ENV),
   # which the Deployment lists after this ConfigMap.
   PLATFORM_ADMIN_EMAIL: ""
-  # Set when the mail relay is chosen; port, STARTTLS and the login switch come from values.yaml, the login itself
-  # from the Secret identity-env (SMTP_USER, SMTP_PASSWORD).
-  SMTP_HOST: ""
+  # Gmail (ADR-068). The sender is the account's own address, so it stays empty here and comes from the Secret
+  # identity-env like the login (SMTP_FROM, SMTP_USER, SMTP_PASSWORD); port, STARTTLS and the login switch are in
+  # values.yaml.
+  SMTP_HOST: smtp.gmail.com
   SMTP_FROM: ""
-  # Set once the Google OAuth client exists; its secret goes into the Secret identity-env (GOOGLE_CLIENT_SECRET).
+  # From the Secret identity-env too, next to GOOGLE_CLIENT_SECRET, so a new client needs no release.
   GOOGLE_CLIENT_ID: ""
 
 resources:
@@ -26,3 +27,7 @@ resources:
     memory: 768Mi
   limits:
     memory: 1Gi
+
+# Only the gateway, its token check and the services of this namespace reach it, and only Prometheus the management port.
+networkPolicy:
+  enabled: true

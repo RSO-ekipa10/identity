@@ -81,13 +81,13 @@ the chart's ConfigMap and the secret ones from the Secret `identity-env` (organi
 | `PLATFORM_ADMIN_USERNAME` | no | User name of the first platform admin, without `@` (`platform-admin`). The user profile refuses `@` in every user name, but the import does not apply the profile, so the entrypoint and the chart's schema refuse it here with the profile's pattern `^[^@]+$`. Addresses sign in too: an address as this name would count as taken, and its owner's sign-up would be refused as an existing account |
 | `PLATFORM_ADMIN_PASSWORD` | **yes** | Its temporary password; the first login asks for a new one |
 | `PLATFORM_ADMIN_EMAIL` | **yes** (a person's address, kept out of the tracked files) | Its e-mail address, the address alone (`platform-admin@example.com`). Imported as verified, so Keycloak never mails it to check it. The real address is a line `PLATFORM_ADMIN_EMAIL=<address>` of the organization secret `IDENTITY_ENV`, never a value in `helm/values-prod.yaml`: the chart keeps the key empty because its schema requires it, and the Deployment lists the Secret after the ConfigMap in `envFrom`, so the Secret's value wins. Without that line Keycloak does not start |
-| `SMTP_HOST` | no | Host of the mail relay that sends the verification mails (`mailpit` locally). Empty in the chart until a relay is chosen, so Keycloak does not start |
+| `SMTP_HOST` | no | Host of the mail relay that sends the verification mails (`mailpit` locally, `smtp.gmail.com` in prod, ADR-068) |
 | `SMTP_PORT` | no | Its port: `587` with STARTTLS, `465` with TLS, `1025` for the local Mailpit |
-| `SMTP_FROM` | no | Sender of the mails: the address alone, such as `no-reply@example.com`, on a domain the relay may send for (the display name `Chance` is fixed in the realm). Empty in the chart like the host |
+| `SMTP_FROM` | no | Sender of the mails: the address alone, such as `no-reply@example.com`, on a domain the relay may send for (the display name `Chance` is fixed in the realm). In prod the address of the Gmail account: a line `SMTP_FROM=<address>` of `IDENTITY_ENV`, which wins over the empty value of the chart like the admin's address. Without it Keycloak does not start |
 | `SMTP_SSL`, `SMTP_STARTTLS` | no | `true` or `false`: TLS from the first byte, or STARTTLS after connecting; never both |
 | `SMTP_AUTH` | no | `true` or `false`: log in at the relay. `true` needs one of the two above, so the password never travels in plain text |
 | `SMTP_USER`, `SMTP_PASSWORD` | **yes** | The relay's login. Required everywhere, also where `SMTP_AUTH` is `false` and Keycloak sends none (any value then) |
-| `GOOGLE_CLIENT_ID` | no | Client id of the Google OAuth client behind the login with Google (type *Web application*, ends in `.apps.googleusercontent.com`; "Setting up the Google client" below). Empty in the chart until the client exists, so Keycloak does not start. `compose.yaml` holds a stand-in |
+| `GOOGLE_CLIENT_ID` | no | Client id of the Google OAuth client behind the login with Google (type *Web application*, ends in `.apps.googleusercontent.com`; "Setting up the Google client" below). In prod a line of `IDENTITY_ENV` next to the secret; without it Keycloak does not start. `compose.yaml` holds a stand-in |
 | `GOOGLE_CLIENT_SECRET` | **yes** | That client's secret; the chart's schema refuses it among the ConfigMap's settings |
 
 The entrypoint also refuses mail settings that Keycloak would accept at start and fail on at the first mail: a switch
@@ -142,9 +142,8 @@ Whoever owns the Google Cloud project creates the client; Keycloak does not star
    *Authorized JavaScript origins* stay empty: Keycloak exchanges the code itself, not the browser. Copy the client id
    and the client secret when Google shows them.
 6. Where the two values go:
-   - `GOOGLE_CLIENT_ID` into `env` of `helm/values-prod.yaml`; it is not a secret.
-   - `GOOGLE_CLIENT_SECRET` into the organization secret `IDENTITY_ENV` as one more line
-     `GOOGLE_CLIENT_SECRET=<secret>`, never into a values file.
+   - Both into the organization secret `IDENTITY_ENV`, as the lines `GOOGLE_CLIENT_ID=<id>` and
+     `GOOGLE_CLIENT_SECRET=<secret>`. The id is no secret, but together they change without a release.
    - Locally, both into a second compose file kept outside the repository
      (`docker compose -f compose.yaml -f <that file> up -d --build`), never into `compose.yaml`.
 7. A new database imports the provider with the realm. A realm that exists already gets it by hand, see "A realm that
@@ -269,7 +268,7 @@ Keycloak serves Prometheus metrics itself, with its own (Micrometer) names such 
   `prometheus.io/`.
 - **Not exposed.** The Service lists the HTTP port only, and the gateway routes nothing to port 9000, so neither
   `/metrics` nor `/health` is reachable from outside the cluster.
-- **NetworkPolicy** (off by default). When it is on, the management port admits only the namespace
+- **NetworkPolicy** (on in the prod values). The management port admits only the namespace
   `networkPolicy.metrics.namespace` (default `monitoring`); the HTTP port's rule stays as it was.
 
 ## A realm that exists already
@@ -372,8 +371,8 @@ $kcadm get identity-provider/instances/google -r chance "${cfg[@]}"   # the secr
   an organization, and it is the only holder of that secret; fine-grained admin permissions (version 2) could take the
   realm roles out of its reach.
 - One replica only (local cache). A second one needs the distributed cache and a load-balancer-friendly setup.
-- The Google client is made at deploy, and both of its settings are required: until `GOOGLE_CLIENT_ID` is in
-  `values-prod.yaml` and `GOOGLE_CLIENT_SECRET` in `IDENTITY_ENV`, Keycloak does not start (exit 64).
+- The Google client is made at deploy, and both of its settings are required: until `GOOGLE_CLIENT_ID` and
+  `GOOGLE_CLIENT_SECRET` are in `IDENTITY_ENV`, Keycloak does not start (exit 64).
 - `KC_HOSTNAME` and `CHANCE_WEB_URL` are empty in `values-prod.yaml` on purpose. Both are `https://<public host>`
   (`KC_HOSTNAME` is the issuer without `/realms/chance`), and the pipeline fills them from the organization variable
   `PUBLIC_HOST` (`host-values` in `ci-cd.yml`). A release without them does not start (`identity: missing settings:
@@ -385,9 +384,9 @@ $kcadm get identity-provider/instances/google -r chance "${cfg[@]}"   # the secr
 The organization's shared workflow runs the checks on every pull request and, on `main`, builds the image once and
 pushes it to Docker Hub; see [`.github/workflows/ci-cd.yml`](.github/workflows/ci-cd.yml). The caller passes the
 organization variable `PUBLIC_HOST` and the two chart values built from it (`host-values`); the prod chart checks of
-a pull request use them too, with the stand-in host `public-host.invalid` where the variable is not visible. The Helm
-deploy with its smoke test (Keycloak ready, the realm imported) and the rollback on failure is switched off for now
-(`deploy: false`).
+a pull request use them too, with the stand-in host `public-host.invalid` where the variable is not visible. A push to `main` also releases the version: the pipeline writes the commit and the image digest into the repository
+[`deployments`](https://github.com/RSO-ekipa10/deployments), from where Argo CD brings them into the namespace `prod`, runs
+the smoke test (Keycloak ready, the realm imported) and has a failed version taken back.
 
 ## Implementation notes
 
@@ -416,8 +415,7 @@ deploy with its smoke test (Keycloak ready, the realm imported) and the rollback
 - Every secret is a required setting: a new one stops Keycloak at start (exit 64) until the Secret `identity-env`
   holds it, so it goes into the organization secret `IDENTITY_ENV` before the deploy that brings it. That is every
   client secret, `SMTP_USER` and `SMTP_PASSWORD`, `GOOGLE_CLIENT_SECRET` and the platform admin's address
-  (`PLATFORM_ADMIN_EMAIL=<address>`); `SMTP_HOST`, `SMTP_FROM` and `GOOGLE_CLIENT_ID` stop it the same way until the
-  prod values hold them.
+  (`PLATFORM_ADMIN_EMAIL=<address>`). `SMTP_FROM` and `GOOGLE_CLIENT_ID` stop it the same way, and are in that secret too.
 - The other services of Chance read their secrets from the files of a mounted Secret (ADR-064); Keycloak keeps them
   in environment variables (`envFrom`). Its options (`KC_DB_PASSWORD`, `KC_BOOTSTRAP_ADMIN_PASSWORD`) have no `*_FILE`
   form, and the realm import fills its `${...}` placeholders (the client secrets, `PLATFORM_ADMIN_*`, `SMTP_*`,
