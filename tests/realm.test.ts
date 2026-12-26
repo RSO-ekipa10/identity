@@ -1,11 +1,12 @@
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   ALWAYS_SET_PASSWORD,
   BROWSER_FLOW,
   CHANCE_FIRST_BROKER_LOGIN_FLOW,
+  CHANCE_RESET_CREDENTIALS_FLOW,
   EMAIL_CHANGE_WARNING,
   FIRST_BROKER_LOGIN_FLOW,
   GOOGLE_SCOPES,
@@ -445,28 +446,50 @@ describe("sign-up sets the password only after the mail link", () => {
 });
 
 describe("password reset", () => {
-  it("is on, and the flow behind it is Keycloak's own", () => {
+  const RESET = CHANCE_RESET_CREDENTIALS_FLOW;
+  const LIMITS = "user-session-limits";
+  const limits = (r: Json): Json => r["authenticatorConfig"].find((config: Json) => config["alias"] === stepOf(r, RESET, LIMITS)["authenticatorConfig"])["config"];
+
+  it("is on and ends every session of the account between the mailed link and the new password", () => {
     const r: Json = realm();
     expect(r["registrationAllowed"]).toBe(true);
     expect(r["resetPasswordAllowed"]).toBe(true);
-    expect(r["resetCredentialsFlow"]).toBeUndefined();
+    expect(r["resetCredentialsFlow"]).toBe(RESET);
+    expect(stepsOf(r, RESET).map((step) => [step["authenticator"] ?? step["flowAlias"], step["requirement"], step["priority"]])).toEqual([
+      ["reset-credentials-choose-user", "REQUIRED", 10],
+      ["reset-credential-email", "REQUIRED", 20],
+      [LIMITS, "REQUIRED", 30],
+      ["reset-password", "REQUIRED", 40],
+      ["chance reset credentials second factor", "CONDITIONAL", 50],
+    ]);
+    expect(limits(r)).toEqual({ userRealmLimit: "1", userClientLimit: "0", behavior: "Terminate oldest session" });
     expect(JSON.stringify(r)).not.toContain(`"alias":"${RESET_CREDENTIALS_FLOW}"`);
   });
 
+  const ORDER = /^reset flow "chance reset credentials": its top-level steps are reset-credentials-choose-user, reset-credential-email, user-session-limits, reset-password, each once, REQUIRED and in this order/;
   const weakened: Weakening[] = [
     ["the reset switched off", (r) => (r["resetPasswordAllowed"] = false), /^resetPasswordAllowed must be true while people sign up themselves/],
     ["the reset left out", (r) => delete r["resetPasswordAllowed"], /^resetPasswordAllowed must be true/],
     ["the reset as the string \"true\"", (r) => (r["resetPasswordAllowed"] = "true"), /^resetPasswordAllowed must be true/],
-    ["another flow bound for the reset", (r) => (r["resetCredentialsFlow"] = "browser"), /^resetCredentialsFlow must be Keycloak's "reset credentials" or left out \(has: browser\)$/],
-    ["a flow bound that is not even a name", (r) => (r["resetCredentialsFlow"] = { alias: "browser" }), /^resetCredentialsFlow must be .* \(has: \{"alias":"browser"\}\)$/],
+    ["Keycloak's own reset flow, by naming none", (r) => delete r["resetCredentialsFlow"], /^resetCredentialsFlow must be "chance reset credentials" \(Keycloak's own flow leaves the account's other sessions signed in; has: none\)$/],
+    ["Keycloak's own reset flow by its name", (r) => (r["resetCredentialsFlow"] = RESET_CREDENTIALS_FLOW), /^resetCredentialsFlow must be "chance reset credentials" \(.*; has: reset credentials\)$/],
+    ["a flow bound that is not even a name", (r) => (r["resetCredentialsFlow"] = { alias: "browser" }), /^resetCredentialsFlow must be .*; has: \{"alias":"browser"\}\)$/],
     ["a reset flow of the file's own under Keycloak's name", (r) => addFlow(r, RESET_CREDENTIALS_FLOW), /^authentication flow "reset credentials": must not be defined in the file/],
+    ["a file without the reset flow", (r) => withoutFlow(r, RESET), /^reset flow "chance reset credentials": must be defined in the file as a top-level flow with providerId basic-flow$/],
+    ["the other sessions left signed in", (r) => stepsOf(r, RESET).splice(2, 1), ORDER],
+    ["the step that ends them switched off", (r) => (stepOf(r, RESET, LIMITS)["requirement"] = "DISABLED"), ORDER],
+    ["sessions that end before anybody followed the link", (r) => (stepOf(r, RESET, LIMITS)["priority"] = 15), ORDER],
+    ["a reset without the mailed link", (r) => stepsOf(r, RESET).splice(1, 1), ORDER],
+    ["the mailed link as one way of several", (r) => (stepOf(r, RESET, "reset-credential-email")["requirement"] = "ALTERNATIVE"), ORDER],
+    ["a new password before the link", (r) => (stepOf(r, RESET, "reset-password")["priority"] = 5), ORDER],
+    ["two steps at one priority", (r) => (stepOf(r, RESET, LIMITS)["priority"] = 20), ORDER],
+    ["a step without a rule of its own", (r) => stepsOf(r, RESET).push({ authenticator: "auth-cookie", authenticatorFlow: false, requirement: "ALTERNATIVE", priority: 5 }), /^reset flow "chance reset credentials": the step auth-cookie is not allowed/],
+    ["room for one session beside the new login", (r) => (limits(r)["userRealmLimit"] = "2"), /^reset flow "chance reset credentials": the step user-session-limits needs userRealmLimit "1" \(.*; has: 2\)$/],
+    ["a reset refused while somebody is signed in", (r) => (limits(r)["behavior"] = "Deny new session"), /needs behavior "Terminate oldest session" \(.*; has: Deny new session\)$/],
+    ["the limit left to Keycloak's default of three", (r) => delete stepOf(r, RESET, LIMITS)["authenticatorConfig"], /needs userRealmLimit "1" \(.*; has: none\)$/],
   ];
 
   it.each(weakened)("the check refuses %s", (_name, change, expected) => expectProblem(change, expected));
-
-  it("takes the built-in flow named in the file as well", () => {
-    expect(mutated((r) => (r["resetCredentialsFlow"] = RESET_CREDENTIALS_FLOW))).toEqual([]);
-  });
 
   it("asks for nothing while nobody can sign up", () => {
     const closed = mutated((r) => {
@@ -1179,8 +1202,11 @@ describe("the image", () => {
     expect(dockerfile).toMatch(/CMD \["start", "--optimized", "--import-realm"\]/);
   });
 
-  it("holds the login theme the realm names, whose only page is the organization picker", () => {
+  it("holds the login theme the realm names: the organization picker and a ticked box that signs the other devices out", () => {
     const login = `themes/${LOGIN_THEME}/login`;
+    expect(readdirSync(new URL(`../${login}`, import.meta.url)).filter((file) => file.endsWith(".ftl")).sort()).toEqual(["password-commons.ftl", "select-organization.ftl"]);
+    // Keycloak's pages call the macro by this name, and its required actions read the box by its own.
+    expect(read(`${login}/password-commons.ftl`)).toMatch(/<#macro logoutOtherSessions>\s*<@field\.checkbox name="logout-sessions" [^>]*value=true \/>/);
     expect(realm()["loginTheme"]).toBe(LOGIN_THEME);
     expect(read("Dockerfile")).toMatch(/^COPY --chown=1000:0 themes\/ \/opt\/keycloak\/themes\/$/m);
     expect(read(".dockerignore")).toMatch(/^!themes\/$/m);

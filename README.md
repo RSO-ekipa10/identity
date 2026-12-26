@@ -15,7 +15,7 @@ get service tokens of their own without admin rights, which the other services a
 |---|---|
 | [`realm/chance-realm.json`](realm/chance-realm.json) | The realm, imported on the first start; secrets are `${...}` placeholders filled from the environment |
 | [`Dockerfile`](Dockerfile) | Optimized Keycloak image (build options baked in at build time) with the realm file and the login theme |
-| [`themes/chance/`](themes/chance/) | Login theme of the realm: Keycloak's `keycloak.v2` with an organization picker of its own, which shows each organization by its readable name and marks a suspended one |
+| [`themes/chance/`](themes/chance/) | Login theme of the realm: Keycloak's `keycloak.v2` with an organization picker of its own, which shows each organization by its readable name and marks a suspended one, and with *Sign out from other devices* ticked |
 | [`docker-entrypoint.sh`](docker-entrypoint.sh) | Refuses to start while a setting is missing, so no placeholder can stay in the realm |
 | [`src/realm-check.ts`](src/realm-check.ts) | Static checks of the realm file, run by the unit tests |
 | [`helm/`](helm/) | Chart with dev and prod values and a `helm test` smoke test |
@@ -41,13 +41,12 @@ get service tokens of their own without admin rights, which the other services a
 | Required actions | Listed in full, because a file that lists any replaces Keycloak's defaults. `VERIFY_EMAIL` (priority 50) runs before `UPDATE_PASSWORD` (57), as in Keycloak 26.8.2's defaults, and the realm check holds that order. `UPDATE_EMAIL` is **on**, where Keycloak adds it switched off: the profile forms and the account console then show a user's address read-only, and a change would go through a link mailed to the new address. The image names the feature behind it (`KC_FEATURES=update-email`). `TERMS_AND_CONDITIONS` and `delete_account` stay off |
 | A user's own address | Users do not change it; an admin does on request. The link of Keycloak's e-mail change works for whoever follows it, in any browser, and moves the asking account to that address as verified. So the link expires after one second (realm attribute `actionTokenGeneratedByUserLifespan.update-email` = `1`) and the mail to the new address does not carry it: the realm's text says that nothing was changed. The realm check allows only this attribute and `CreateDefaultClientScopes` (a lifetime per kind of link would override the 5 minutes above) and wants `internationalizationEnabled` off, because the realm's mail texts exist in English only |
 | Lifetimes | A login page works for 15 minutes (`accessCodeLifespanLogin` 900, Keycloak's default is 30), the page of a required action for 5 (`accessCodeLifespanUserAction` 300) and a link mailed at a user's request for 5 (`actionTokenGeneratedByUserLifespan` 300). The realm check refuses longer ones |
-| Password reset | `resetPasswordAllowed` is on: *Forgot Password?* on the login page starts Keycloak's built-in flow `reset credentials`, which mails the account's address a link through the same `smtpServer`; the password chosen there replaces the old one. The realm check requires the reset while sign-up is open and refuses any other reset flow, bound to the realm or defined in the file under Keycloak's name |
+| Password reset | `resetPasswordAllowed` is on: *Forgot Password?* on the login page starts the realm's own flow `chance reset credentials` (`resetCredentialsFlow`), which mails the account's address a link through the same `smtpServer`; the password chosen there replaces the old one. The steps are those of Keycloak's `reset credentials` and one more: once the link was followed, `user-session-limits` with room for one session (`userRealmLimit` 1, *Terminate oldest session*) ends every session the account has. The realm check requires the reset while sign-up is open, these steps in this order and that limit, and refuses any other step or flow |
 | Google login | The identity provider `google` (Keycloak's own Google provider) puts a *Google* link on the login page next to the password form. Its client is `${GOOGLE_CLIENT_ID}` with `${GOOGLE_CLIENT_SECRET}`, its scopes are `openid email profile`, and `trustEmail` is on, so an address Google has verified counts as verified here. The profile is taken from Google at the first login only (`syncMode` `IMPORT`), and Google's tokens are not kept. A Google user's first login runs the realm's own flow `chance first broker login`, which is also the realm's `firstBrokerLoginFlow` for a provider added later: it links Google to an account that exists only after that account's password and, if it has one, its one-time code ("Google login" below). The realm check allows no second provider, no further config key, no flow of the file under the name of Keycloak's `first broker login`, no `idp-auto-link` step in any flow and no provider mapper but the one of the next row |
 | User names | A Google user is named `google.<Google's id of the account>` by the provider's only mapper (`oidc-username-idp-mapper`, template `google.${CLAIM.sub}`, target `LOCAL`), never by what Google calls the person. The user profile is Keycloak's default with one more rule, a pattern that refuses `@` in a user name; the address signs a user in as well (`loginWithEmailAllowed`). So nobody's user name is the name or the address a later Google login of somebody else would look for. The realm check wants the mapper, the pattern, Keycloak's own validations of the user name, and the address and the names required and editable on the sign-up form |
 | Security | TLS required for external requests, brute-force protection, passwords of at least 12 characters, access tokens valid for 5 minutes, refresh tokens used once |
-
 | Browser login | The realm's own flow `chance browser` (`browserFlow`): the session cookie, a provider, or the user name and the password on one page, then the one-time code of a user who has one. The organization picker runs only in a session that is signed in; its condition is the role `default-roles-chance`, which Keycloak gives every user it creates and the realm file gives the platform admin it imports. The realm check wants this order, one page for the user name and the password, the condition on the organization step, the one-time code after the password and no step it has no rule for |
-| Login theme | `chance` (`loginTheme`), in [`themes/chance/`](themes/chance/): every page is Keycloak's `keycloak.v2` but the organization picker. It lists an organization by the attribute `displayName` that the tenants service writes (the organization's name and alias stay the tenant id, which lookups and tokens use) and by its tenant id where the attribute is missing, and it marks one whose attribute `status` is `suspended` with *(suspended)* in red. A suspended organization stays selectable (ADR-066): its members still read and withdraw, and the services refuse its changes |
+| Login theme | `chance` (`loginTheme`), in [`themes/chance/`](themes/chance/): every page is Keycloak's `keycloak.v2` but the organization picker, and the box *Sign out from other devices* is ticked where a new password or second factor is set (Keycloak leaves it unticked). The picker lists an organization by the attribute `displayName` that the tenants service writes (the organization's name and alias stay the tenant id, which lookups and tokens use) and by its tenant id where the attribute is missing, and it marks one whose attribute `status` is `suspended` with *(suspended)* in red. A suspended organization stays selectable (ADR-066): its members still read and withdraw, and the services refuse its changes |
 
 The realm check accepts no client beyond the ones in this table: one nobody reviewed could hold any flow, scope or
 mapper.
@@ -156,7 +155,7 @@ Whoever owns the Google Cloud project creates the client; Keycloak does not star
 The ways an account could end up in the wrong hands, what Keycloak 26.8.2 does about each by itself, and what closes
 it here. Every closing setting is a rule of the realm check with test cases that fail without it (`tests/realm.test.ts`,
 "account takeover protections" and "sign-up sets the password only after the mail link"). The integration tests play
-T1, T2, T3, T5 and T9 on a real Keycloak, with a second realm standing in for Google.
+T1, T2, T3, T5, T9 and T10 on a real Keycloak, with a second realm standing in for Google.
 
 | | Way in | Keycloak by itself | Here |
 |---|---|---|---|
@@ -169,9 +168,13 @@ T1, T2, T3, T5 and T9 on a real Keycloak, with a second realm standing in for Go
 | T7 | Google with the platform admin's address | The first-login flow finds the admin by its address | The admin's password, as for every account. *Forgot Password?* on that page mails the admin's address, so whoever reads that mailbox and holds a Google account with the address can link it |
 | T8 | A service that trusts `email_verified` | The claim is `true` once the address was verified, by the mailed link or by Google (`trustEmail`) | Unchanged: the rows above keep a verified address with its owner. The tenants service lets only a verified address create an organization |
 | T9 | Somebody signs up under the user name a person's first Google login would get, or with that person's address as the user name | `idp-create-user-if-unique` looks for an account by the address and then by the user name the new account would take from the provider; a match sends the login to *Account already exists* for an account that is not the person's | Google users are named `google.<Google's id of the account>`, and the user profile refuses `@` in a user name, so a sign-up can take neither the address nor a name somebody could guess. The one user the import brings in, the platform admin, gets its name from `PLATFORM_ADMIN_USERNAME`, which the entrypoint and the chart refuse with `@` |
+| T10 | Somebody who knew the password is signed in when the owner resets it | The sessions from before stay, for up to 10 hours while they are used, unless the owner ticks *Sign out from other devices* on the page of the new password, which does not say so | The reset flow ends every session of the account once the mailed link was followed, whatever that page sends. The box is ticked as well, for somebody who signs in with the old password before the new one is chosen |
 
 What stays open:
 
+- A reset ends sessions, not the access tokens they got before: one of those works until it expires, 5 minutes at
+  most. Whoever signs in with the old password between the mailed link and the new one stays when the person takes
+  the tick off *Sign out from other devices*.
 - Whoever knows an account's password, or reads its mailbox (the reset mail), owns the account. For the platform
   admin that includes linking Google through a reset (T7).
 - The platform admin's temporary password is a deployment secret until the first login.
@@ -218,13 +221,13 @@ The pipeline runs the integration tests on every pull request too.
 The unit tests change the realm file one setting at a time and expect the realm check to name the problem (a
 weakened client, a secret written into the file, a password on the sign-up form, `UPDATE_EMAIL` off, a longer
 lifetime, a verification mail without its warning, a link in the mail of an e-mail change, a realm attribute nobody
-listed, a second language, the password reset off, a second identity provider, a first-login flow with a review page,
-a mailed link, no password or no one-time code, a provider mapper that hands out a role, a user profile that takes
-`@` in a user name, a description longer than Keycloak's column, a browser login that asks for the user name alone
-or for the organization of a user it does not know yet, ...), and they run `docker-entrypoint.sh` with the settings it
-must refuse: a missing one, mail settings that would fail at the first mail, a platform admin's address that is none,
-a platform admin's user name with `@`, a missing Google client. A further test keeps the pattern of the entrypoint
-and of the chart's schema for that name equal to the user profile's.
+listed, a second language, the password reset off or one that leaves the other sessions, a second identity provider,
+a first-login flow with a review page, a mailed link, no password or no one-time code, a provider mapper that hands
+out a role, a user profile that takes `@` in a user name, a description longer than Keycloak's column, a browser
+login that asks for the user name alone or for the organization of a user it does not know yet, ...), and they run
+`docker-entrypoint.sh` with the settings it must refuse: a missing one, mail settings that would fail at the first
+mail, a platform admin's address that is none, a platform admin's user name with `@`, a missing Google client. A
+further test keeps the pattern of the entrypoint and of the chart's schema for that name equal to the user profile's.
 
 The integration tests start `compose.yaml` and check what the services rely on: the issuer and its signing keys,
 health and metrics on the management port only, the filled-in placeholders, what the `tenants` service account may
@@ -234,7 +237,9 @@ right, and that a member's access token holds the requested organization with th
 role in another organization stays out of it. They also sign a person up through Keycloak's form: a user name with
 `@` is refused, the account has neither a verified address nor a password, the verification mail (read back from
 Mailpit) carries the realm's text, and its link, opened in a second browser, has that browser choose the password
-while the one that signed up is left with an error page.
+while the one that signed up is left with an error page. A password reset is played with other browsers signed in:
+following the link ends their sessions and refresh tokens whatever the page sends, and the ticked box ends the one of
+somebody who came in with the old password after that.
 
 Google cannot be driven from a test. The tests read the provider as it was imported (the client of `compose.yaml`,
 the masked secret, the mapper), and a second realm of the same Keycloak stands in for Google as an OpenID Connect
@@ -345,6 +350,25 @@ Themes → Login theme* `chance`.
 $kcadm update realms/chance "${cfg[@]}" -s loginTheme=chance
 ```
 
+**A reset that ends the other sessions.** Console: *Authentication → Flows → reset credentials → Duplicate* as
+`chance reset credentials`; in the copy *Add step → User session count limiter*, moved to right below *Send Reset
+Email* and *Required*, with the settings *Maximum concurrent sessions for each user within this realm* 1, the one per
+client 0 and *Terminate oldest session*; then *Bind flow → Reset credentials flow*. The ticked box comes with the image.
+
+```bash
+flow='authentication/flows/chance%20reset%20credentials'
+$kcadm create authentication/flows/reset%20credentials/copy -r chance "${cfg[@]}" -s 'newName=chance reset credentials'
+$kcadm create "$flow/executions/execution" -r chance "${cfg[@]}" -s provider=user-session-limits
+step=$($kcadm get "$flow/executions" -r chance "${cfg[@]}" --fields id,providerId --format csv --noquotes \
+  | sed -n 's/,user-session-limits$//p')
+$kcadm create "authentication/executions/$step/config" -r chance "${cfg[@]}" \
+  -s 'alias=chance reset credentials no other sessions' -s config.userRealmLimit=1 -s config.userClientLimit=0 \
+  -s 'config.behavior=Terminate oldest session'
+$kcadm update "$flow/executions" -r chance "${cfg[@]}" -n -b "{\"id\": \"$step\", \"requirement\": \"REQUIRED\", \"priority\": 25}"
+$kcadm update realms/chance "${cfg[@]}" -s 'resetCredentialsFlow=chance reset credentials'
+$kcadm get "$flow/executions" -r chance "${cfg[@]}" --fields priority,providerId,requirement --format csv --noquotes
+```
+
 **Password reset and Google login.** Console: *Realm settings → Login → Forgot password*. The first-login flow comes
 before the provider: *Authentication → Flows → Create flow* `chance first broker login` with its three subflows and
 their steps as the realm file lists them, then *Bind flow → First broker login flow*. Then *Identity providers →
@@ -402,8 +426,13 @@ the smoke test (Keycloak ready, the realm imported) and has a failed version tak
   `always_set_password_on_register_form` is not `true`; it then stores no credential and adds `UPDATE_PASSWORD`.
   Keycloak's built-in `registration` flow has the same steps, but the realm check can only read a flow the file
   defines. An import creates the file's flows, then every built-in flow the file lacks, and binds `registrationFlow`
-  by its alias, so the file defines its own flows and leaves Keycloak's others (the password reset, the direct grant,
-  the client authentication) as they are.
+  by its alias, so the file defines its own flows and leaves Keycloak's others (the direct grant, the client
+  authentication) as they are.
+- The reset flow: Keycloak 26.8.4 has no setting that ends the other sessions, neither on the steps of `reset
+  credentials` nor on the action `UPDATE_PASSWORD`; it reads the box `logout-sessions` of the page and nothing else.
+  `user-session-limits` counts the account's sessions before the login that follows is one of them, so a limit of 1
+  leaves none, and it runs only in the browser that followed the mailed link. The page comes after it, which is why
+  the box matters for somebody who signs in between the two.
 - `localizationTexts` are message patterns: in the verification mail `{0}` is the link, `{2}` the realm's name and
   `{3}` the link's lifetime in words, and an apostrophe would start a quotation, so the texts hold none. They apply
   while `internationalizationEnabled` is off.
@@ -457,10 +486,12 @@ the smoke test (Keycloak ready, the realm imported) and has a failed version tak
   which is why the platform admin's entry names the default role; without it the admin's signed-in session would get
   the password form again.
 - The login theme is a folder in the image (`/opt/keycloak/themes/chance`), which Keycloak reads when it runs. It
-  holds one template, `select-organization.ftl` after the one of Keycloak's base theme, two messages and one class
-  name (`kcOrganizationSuspendedClass`, a PatternFly utility of `keycloak.v2`). The template prints the attributes
-  escaped. Keycloak writes the gzip copies of a theme's style sheets and scripts into `/opt/keycloak/data/tmp`, so
-  the read-only container gets that folder as a tmpfs under compose and as an `emptyDir` in the chart.
+  holds two templates, two messages and one class name (`kcOrganizationSuspendedClass`, a PatternFly utility of
+  `keycloak.v2`). `select-organization.ftl`, after the one of Keycloak's base theme, prints the attributes escaped.
+  `password-commons.ftl` holds nothing but the box *Sign out from other devices*, which Keycloak's pages for a new
+  password, a one-time code, recovery codes and a security key take from there. Keycloak writes the gzip copies of a
+  theme's style sheets and scripts into `/opt/keycloak/data/tmp`, so the read-only container gets that folder as a
+  tmpfs under compose and as an `emptyDir` in the chart.
 - Why a scope of our own instead of the built-in `organization` (Keycloak 26.8.2, from its source and documentation):
   an import creates the built-in scopes only when the file defines none, unless the realm attribute
   `CreateDefaultClientScopes` is `true`, and a file scope named like a built-in one would then exist twice. A request

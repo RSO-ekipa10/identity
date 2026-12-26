@@ -4,7 +4,7 @@
 
 export type Realm = Record<string, unknown>;
 
-/** The realm role the services check (plan section 3). The tenant role is a group of the organization (token contract v2). */
+/** The realm role the services check. The tenant role is a group of the organization (token contract v2). */
 export const REALM_ROLES = ["platform-admin"] as const;
 
 /**
@@ -17,8 +17,9 @@ export const RETIRED_ROLES: readonly string[] = ["tenant-admin", "trader"];
 export const API_AUDIENCE = "chance";
 
 /**
- * The login theme in themes/. It changes one page of Keycloak's: the organization picker shows each organization's
- * readable name and marks a suspended one, where Keycloak's own shows the tenant id and nothing else.
+ * The login theme in themes/. It changes two things of Keycloak's: the organization picker shows each organization's
+ * readable name and marks a suspended one, where Keycloak's own shows the tenant id and nothing else, and the box
+ * "Sign out from other devices" is ticked where a new password or second factor is set.
  */
 export const LOGIN_THEME = "chance";
 
@@ -82,8 +83,22 @@ const SMTP_FIXED_KEYS = ["fromDisplayName"];
 /** A literal here would be a relay's address or login in a tracked file. */
 const SMTP_PRIVATE_KEYS = ["host", "user", "password"];
 
-/** Keycloak's built-in flow behind "Forgot Password?": it mails the account's address a link that sets a new password. */
+/**
+ * Keycloak's built-in flow behind "Forgot Password?": it mails the account's address a link that sets a new password,
+ * and leaves everybody signed in who was, unless the person ticks a box on the page of the new password.
+ */
 export const RESET_CREDENTIALS_FLOW = "reset credentials";
+/**
+ * The realm's own flow has the same steps and one more: after the mailed link every session of the account ends. A
+ * reset is what somebody does who fears that another person is in.
+ */
+export const CHANCE_RESET_CREDENTIALS_FLOW = "chance reset credentials";
+const END_SESSIONS_STEP = "user-session-limits";
+/** In this order: a link nobody followed must end no session. */
+const RESET_STEPS = ["reset-credentials-choose-user", "reset-credential-email", END_SESSIONS_STEP, "reset-password"];
+const RESET_SECOND_FACTOR_STEPS = ["conditional-user-configured", "reset-otp"];
+/** Keycloak ends as many of the oldest sessions as it takes to stay within the limit with the login that follows. */
+const END_SESSIONS_SETTINGS: Readonly<Record<string, string>> = { userRealmLimit: "1", behavior: "Terminate oldest session" };
 
 /**
  * Google as a second way to log in, next to the password (identity brokering). The OAuth client is made in the Google
@@ -824,7 +839,8 @@ function checkDescriptions(realm: Realm, problems: string[]): void {
 
 /**
  * Whoever signs up chooses a password and may forget it: "Forgot Password?" mails the account's address a link that
- * sets a new one, which replaces the old. The flow behind it stays Keycloak's own, whose only proof is that link.
+ * sets a new one, which replaces the old. The realm's own flow asks for that link, ends every session of the account
+ * and only then has a new password chosen.
  */
 function checkPasswordReset(realm: Realm, problems: string[]): void {
   // Without sign-up an admin creates every account and resets its password too.
@@ -833,11 +849,35 @@ function checkPasswordReset(realm: Realm, problems: string[]): void {
     problems.push("resetPasswordAllowed must be true while people sign up themselves (a forgotten password would otherwise need an admin)");
   }
   const bound = realm["resetCredentialsFlow"];
-  if (bound !== undefined && bound !== RESET_CREDENTIALS_FLOW) {
-    problems.push(`resetCredentialsFlow must be Keycloak's "${RESET_CREDENTIALS_FLOW}" or left out (has: ${shown(bound)})`);
+  if (bound !== CHANCE_RESET_CREDENTIALS_FLOW) {
+    problems.push(`resetCredentialsFlow must be "${CHANCE_RESET_CREDENTIALS_FLOW}" (Keycloak's own flow leaves the account's other sessions signed in; has: ${shown(bound)})`);
   }
   if (flowNamed(realm, RESET_CREDENTIALS_FLOW)) {
-    problems.push(`authentication flow "${RESET_CREDENTIALS_FLOW}": must not be defined in the file (an import would replace Keycloak's flow, which resets a password only through the mailed link)`);
+    problems.push(`authentication flow "${RESET_CREDENTIALS_FLOW}": must not be defined in the file (it would stand in for Keycloak's flow of that name; the realm's own is "${CHANCE_RESET_CREDENTIALS_FLOW}")`);
+  }
+  const where = `reset flow "${CHANCE_RESET_CREDENTIALS_FLOW}"`;
+  const top = flowNamed(realm, CHANCE_RESET_CREDENTIALS_FLOW);
+  if (top?.["topLevel"] !== true || top["providerId"] !== "basic-flow") {
+    problems.push(`${where}: must be defined in the file as a top-level flow with providerId basic-flow`);
+    return;
+  }
+  const steps = stepsOf(realm, CHANCE_RESET_CREDENTIALS_FLOW, where, problems);
+  const known = [...RESET_STEPS, ...RESET_SECOND_FACTOR_STEPS];
+  for (const step of steps.filter((candidate) => !known.includes(candidate.authenticator))) {
+    problems.push(`${where}: the step ${step.authenticator} is not allowed (only ${known.join(", ")})`);
+  }
+  const required = RESET_STEPS.map((authenticator) => {
+    const [step, ...again] = steps.filter((candidate) => candidate.authenticator === authenticator);
+    return again.length === 0 && step?.via.length === 0 && step.requirement === "REQUIRED" && typeof step.priority === "number" ? step.priority : Number.NaN;
+  });
+  if (!required.every((priority, at) => priority > (required[at - 1] ?? -1))) {
+    problems.push(`${where}: its top-level steps are ${RESET_STEPS.join(", ")}, each once, REQUIRED and in this order (the mailed link is the only proof, and nothing happens before it)`);
+  }
+  const settings = settingsOf(realm, steps.find((step) => step.authenticator === END_SESSIONS_STEP)?.config);
+  for (const [key, value] of Object.entries(END_SESSIONS_SETTINGS)) {
+    if (settings[key] !== value) {
+      problems.push(`${where}: the step ${END_SESSIONS_STEP} needs ${key} "${value}" (whoever was signed in before the reset would otherwise stay, or the reset be refused; has: ${shown(settings[key])})`);
+    }
   }
 }
 

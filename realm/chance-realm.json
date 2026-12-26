@@ -8,6 +8,7 @@
   "browserFlow": "chance browser",
   "registrationAllowed": true,
   "registrationFlow": "chance registration",
+  "resetCredentialsFlow": "chance reset credentials",
   "firstBrokerLoginFlow": "chance first broker login",
   "registrationEmailAsUsername": false,
   "loginWithEmailAllowed": true,
@@ -75,6 +76,14 @@
       "config": {
         "condUserRole": "default-roles-chance",
         "negate": "false"
+      }
+    },
+    {
+      "alias": "chance reset credentials no other sessions",
+      "config": {
+        "userRealmLimit": "1",
+        "userClientLimit": "0",
+        "behavior": "Terminate oldest session"
       }
     }
   ],
@@ -156,6 +165,31 @@
         { "authenticator": "registration-password-action", "authenticatorFlow": false, "requirement": "REQUIRED", "priority": 50 },
         { "authenticator": "registration-recaptcha-action", "authenticatorFlow": false, "requirement": "DISABLED", "priority": 60 },
         { "authenticator": "registration-terms-and-conditions", "authenticatorFlow": false, "requirement": "DISABLED", "priority": 70 }
+      ]
+    },
+    {
+      "alias": "chance reset credentials",
+      "description": "Forgot Password?: the mailed link, then the end of every session the account has, then the new password. The limit of one session leaves room for the login that follows and for nothing else",
+      "providerId": "basic-flow",
+      "topLevel": true,
+      "builtIn": false,
+      "authenticationExecutions": [
+        { "authenticator": "reset-credentials-choose-user", "authenticatorFlow": false, "requirement": "REQUIRED", "priority": 10 },
+        { "authenticator": "reset-credential-email", "authenticatorFlow": false, "requirement": "REQUIRED", "priority": 20 },
+        { "authenticator": "user-session-limits", "authenticatorConfig": "chance reset credentials no other sessions", "authenticatorFlow": false, "requirement": "REQUIRED", "priority": 30 },
+        { "authenticator": "reset-password", "authenticatorFlow": false, "requirement": "REQUIRED", "priority": 40 },
+        { "authenticatorFlow": true, "flowAlias": "chance reset credentials second factor", "requirement": "CONDITIONAL", "priority": 50 }
+      ]
+    },
+    {
+      "alias": "chance reset credentials second factor",
+      "description": "An account with a one-time code sets up a new one after the reset",
+      "providerId": "basic-flow",
+      "topLevel": false,
+      "builtIn": false,
+      "authenticationExecutions": [
+        { "authenticator": "conditional-user-configured", "authenticatorFlow": false, "requirement": "REQUIRED", "priority": 10 },
+        { "authenticator": "reset-otp", "authenticatorFlow": false, "requirement": "REQUIRED", "priority": 20 }
       ]
     },
     {

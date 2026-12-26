@@ -461,6 +461,109 @@ describe("sign-up", () => {
   });
 });
 
+describe("a password reset", () => {
+  const OLD = "Integration-test-1";
+  const CHOSEN = "Chosen-after-reset-1"; // hooks:allow local test value
+
+  /** A user of a test's own with a client to sign in to. */
+  const someone = async (prefix: string) => {
+    const username = `${prefix}-${randomUUID().slice(0, 8)}`;
+    await createUser(await masterToken(), username);
+    const clientId = `it-${username}`;
+    await browserClient(clientId);
+    return { username, clientId };
+  };
+  type Someone = Awaited<ReturnType<typeof someone>>;
+
+  /** The refresh token of a sign-in with the old password in that browser. */
+  const enter = async (open: Browser, { username, clientId }: Someone): Promise<string> =>
+    (await redeem(clientId, (await signIn(open, authorizeUrl(clientId), username, OLD)).location))["refresh_token"] as string;
+
+  /** Whether that browser still gets a code without any page. */
+  const isIn = async (open: Browser, { clientId }: Someone): Promise<boolean> => (await open(authorizeUrl(clientId))).status === 302;
+
+  /** "Forgot Password?" on the login page, up to the mail. */
+  const askForReset = async (open: Browser, { username, clientId }: Someone): Promise<void> => {
+    const login = await open(authorizeUrl(clientId));
+    const forgot = /href="([^"]*\/login-actions\/reset-credentials[^"]*)"/.exec(login.html)?.[1]?.replaceAll("&amp;", "&") ?? "";
+    const form = await open(new URL(forgot, BASE).href);
+    await follow(open, await open(formAction(form.html), { username }));
+  };
+
+  /** The same and the mailed link, up to the page that asks for the new password. */
+  const followResetLink = async (open: Browser, person: Someone): Promise<Page> => {
+    await askForReset(open, person);
+    const { link } = await mailedLink(`${person.username}@example.com`);
+    const page = await follow(open, await open(link));
+    expect(page.html).toMatch(/id="password-new"/);
+    return page;
+  };
+
+  const boxOn = (page: Page): string => /<input[^>]*name="logout-sessions"[^>]*>/.exec(page.html)?.[0] ?? "";
+
+  it("runs the realm's own flow", async () => {
+    const admin = await masterToken();
+    expect(((await api(admin, "GET", "")).json as Json)["resetCredentialsFlow"]).toBe("chance reset credentials");
+    const steps = (await api(admin, "GET", `/authentication/flows/${encodeURIComponent("chance reset credentials")}/executions`)).json as Json[];
+    expect(steps.map((step) => [step["level"], step["providerId"] ?? step["displayName"], step["requirement"]])).toEqual([
+      [0, "reset-credentials-choose-user", "REQUIRED"],
+      [0, "reset-credential-email", "REQUIRED"],
+      [0, "user-session-limits", "REQUIRED"],
+      [0, "reset-password", "REQUIRED"],
+      [0, "chance reset credentials second factor", "CONDITIONAL"],
+      [1, "conditional-user-configured", "REQUIRED"],
+      [1, "reset-otp", "REQUIRED"],
+    ]);
+    const limits = steps.find((step) => step["providerId"] === "user-session-limits")?.["authenticationConfig"] as string;
+    expect(((await api(admin, "GET", `/authentication/config/${limits}`)).json as Json)["config"]).toEqual({ userRealmLimit: "1", userClientLimit: "0", behavior: "Terminate oldest session" });
+  });
+
+  it("ends every session the account had, whatever the page of the new password sends", async () => {
+    const person = await someone("reset");
+    const [first, second, own] = [browser(), browser(), browser()];
+    const refreshTokens = [await enter(first, person), await enter(second, person)];
+    expect([await isIn(first, person), await isIn(second, person)]).toEqual([true, true]);
+
+    const page = await followResetLink(own, person);
+    // The box left out, as a browser sends it unticked.
+    const back = await follow(own, await own(formAction(page.html), { "password-new": CHOSEN, "password-confirm": CHOSEN }));
+    expect(back.location).toMatch(/^http:\/\/localhost:5173\/auth\/callback\?.*code=/);
+
+    expect([await isIn(first, person), await isIn(second, person), await isIn(own, person)]).toEqual([false, false, true]);
+    for (const refreshToken of refreshTokens) {
+      await expect(tokensFor("chance", { grant_type: "refresh_token", client_id: person.clientId, refresh_token: refreshToken })).rejects.toThrow("invalid_grant");
+    }
+    const refused = await signIn(browser(), authorizeUrl(person.clientId), person.username, OLD);
+    expect(refused.html).toContain("Invalid username or password.");
+  });
+
+  it.each([
+    ["signs out whoever used the old password after the link was followed", true],
+    ["leaves them signed in only when the person takes the tick away", false],
+  ])("%s", async (_name, asServed) => {
+    const person = await someone("late");
+    const [late, own] = [browser(), browser()];
+    const page = await followResetLink(own, person);
+    await enter(late, person);
+    expect(await isIn(late, person)).toBe(true);
+
+    expect(boxOn(page)).toMatch(/\schecked\b/);
+    const box: Record<string, string> = asServed ? { "logout-sessions": "on" } : {};
+    await follow(own, await own(formAction(page.html), { "password-new": CHOSEN, "password-confirm": CHOSEN, ...box }));
+    expect(await isIn(late, person)).toBe(!asServed);
+    expect(await isIn(own, person)).toBe(true);
+  });
+
+  it("ends no session while nobody has followed the link", async () => {
+    const person = await someone("asked");
+    const signedIn = browser();
+    await enter(signedIn, person);
+    await askForReset(browser(), person);
+    expect(await mailsTo(`${person.username}@example.com`)).toHaveLength(1);
+    expect(await isIn(signedIn, person)).toBe(true);
+  });
+});
+
 describe("a first login through an identity provider", () => {
   // Google cannot be driven from a test. A second realm of this Keycloak stands in for it, as an OpenID Connect
   // provider added to the realm afterwards: it names no first-login flow and so runs the realm's own, and it gets
