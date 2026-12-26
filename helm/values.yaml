@@ -61,7 +61,7 @@ env:
 
 resources:
   requests:
-    cpu: 250m
+    cpu: 100m # 3m at rest in AKS; without a limit the start takes what is free
     memory: 768Mi
   limits:
     memory: 1Gi
