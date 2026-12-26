@@ -635,8 +635,9 @@ describe("Google login", () => {
       expect(REALM_PLACEHOLDERS, setting).toContain(setting);
     }
     expect(config(r)["defaultScope"].split(" ").sort()).toEqual([...GOOGLE_SCOPES].sort());
-    expect(Object.keys(config(r)).sort()).toEqual(["clientId", "clientSecret", "defaultScope", "syncMode"]);
+    expect(Object.keys(config(r)).sort()).toEqual(["claimFilterName", "claimFilterValue", "clientId", "clientSecret", "defaultScope", "filteredByClaim", "syncMode"]);
     expect(config(r)["syncMode"]).toBe("IMPORT");
+    expect(config(r)).toMatchObject({ filteredByClaim: "true", claimFilterName: "email_verified", claimFilterValue: "true" });
     expect(google(r)["firstBrokerLoginFlowAlias"]).toBe(CHANCE_FIRST_BROKER_LOGIN_FLOW);
     // One mapper, which names the account by Google's id of it.
     expect(GOOGLE_USERNAME_TEMPLATE).toBe("google.${CLAIM.sub}");
@@ -679,7 +680,15 @@ describe("Google login", () => {
     ["offline access asked of Google", (r) => (config(r)["defaultScope"] = "openid email profile offline_access"), /config\.defaultScope must be "openid email profile"/],
     ["no scopes", (r) => delete config(r)["defaultScope"], /config\.defaultScope must be "openid email profile", in any order \(has: none\)$/],
     ["the profile overwritten at every login", (r) => (config(r)["syncMode"] = "FORCE"), /^identity provider google: config\.syncMode must be "IMPORT" .*has: FORCE\)$/],
-    ["an issuer that is not Google's", (r) => (config(r)["issuer"] = "https://accounts.example.com"), /^identity provider google: config\.issuer is not allowed \(only clientId, clientSecret, defaultScope, syncMode\)$/],
+    ["an issuer that is not Google's", (r) => (config(r)["issuer"] = "https://accounts.example.com"), /^identity provider google: config\.issuer is not allowed \(only clientId, clientSecret, defaultScope, syncMode, filteredByClaim, claimFilterName, claimFilterValue\)$/],
+    [
+      "T11: addresses Google has not verified",
+      (r) => delete config(r)["filteredByClaim"],
+      /^identity provider google: config\.filteredByClaim must be "true" \(an address Google has not verified would get an account, .*; has: none\)$/,
+    ],
+    ["T11: the claim check switched off", (r) => (config(r)["filteredByClaim"] = "false"), /^identity provider google: config\.filteredByClaim must be "true" \(.*; has: false\)$/],
+    ["T11: another claim checked", (r) => (config(r)["claimFilterName"] = "email"), /^identity provider google: config\.claimFilterName must be "email_verified" \(.*; has: email\)$/],
+    ["T11: any value of the claim taken", (r) => (config(r)["claimFilterValue"] = ".*"), /^identity provider google: config\.claimFilterValue must be "true" \(.*; has: \.\*\)$/],
     ["a refresh token from Google", (r) => (config(r)["offlineAccess"] = "true"), /^identity provider google: config\.offlineAccess is not allowed/],
     [
       "a mapper that makes every Google user a platform admin",
@@ -1202,7 +1211,7 @@ describe("the image", () => {
     expect(dockerfile).toMatch(/CMD \["start", "--optimized", "--import-realm"\]/);
   });
 
-  it("holds the login theme the realm names: the organization picker and a ticked box that signs the other devices out", () => {
+  it("holds the login theme the realm names: the organization picker, a ticked box that signs the other devices out and three messages", () => {
     const login = `themes/${LOGIN_THEME}/login`;
     expect(readdirSync(new URL(`../${login}`, import.meta.url)).filter((file) => file.endsWith(".ftl")).sort()).toEqual(["password-commons.ftl", "select-organization.ftl"]);
     // Keycloak's pages call the macro by this name, and its required actions read the box by its own.
@@ -1232,6 +1241,8 @@ describe("the image", () => {
       expect(picker, key).toContain(`msg("${key}")`);
       expect(messages, key).toMatch(new RegExp(`^${key}=\\S`, "m"));
     }
+    // Keycloak's own text speaks of an ID token and sends the person to an administrator.
+    expect(messages).toMatch(/^federatedIdentityUnmatchedEssentialClaimMessage=.*e-mail address/m);
   });
 
   it("runs on a read-only file system with a tmp folder of its own, under compose and in the chart", () => {

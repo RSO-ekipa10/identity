@@ -502,7 +502,10 @@
         "clientId": "${GOOGLE_CLIENT_ID}",
         "clientSecret": "${GOOGLE_CLIENT_SECRET}",
         "defaultScope": "openid email profile",
-        "syncMode": "IMPORT"
+        "syncMode": "IMPORT",
+        "filteredByClaim": "true",
+        "claimFilterName": "email_verified",
+        "claimFilterValue": "true"
       }
     }
   ],

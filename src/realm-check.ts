@@ -103,8 +103,8 @@ const END_SESSIONS_SETTINGS: Readonly<Record<string, string>> = { userRealmLimit
 /**
  * Google as a second way to log in, next to the password (identity brokering). The OAuth client is made in the Google
  * Cloud Console at deploy, so its id and secret come from the environment. Keycloak's provider "google" knows Google's
- * endpoints and issuer itself and fails the import on another issuer, so the config holds the client, the scopes and
- * the sync mode and nothing else.
+ * endpoints and issuer itself and fails the import on another issuer, so the config holds the client, the scopes, the
+ * sync mode and the claim every login needs, and nothing else.
  */
 export const GOOGLE_PROVIDER = "google";
 export const GOOGLE_SETTINGS: Readonly<Record<string, string>> = {
@@ -114,7 +114,14 @@ export const GOOGLE_SETTINGS: Readonly<Record<string, string>> = {
 export const GOOGLE_SCOPES: readonly string[] = ["openid", "email", "profile"];
 /** The profile comes from Google at the first login only; FORCE would overwrite the account's address at every login. */
 const GOOGLE_SYNC_MODE = "IMPORT";
-const GOOGLE_CONFIG_KEYS = [...Object.keys(GOOGLE_SETTINGS), "defaultScope", "syncMode"];
+/**
+ * Keycloak's "essential claim": a login whose ID token does not hold it ends before any account is made or found.
+ * Without it, an address Google has not verified gets an account that waits for the mailed link. The owner of the
+ * address who follows that link proves it for whoever made the account, and is not asked for a password, because an
+ * account from a provider needs none.
+ */
+export const VERIFIED_ADDRESS_ONLY: Readonly<Record<string, string>> = { filteredByClaim: "true", claimFilterName: "email_verified", claimFilterValue: "true" };
+const GOOGLE_CONFIG_KEYS = [...Object.keys(GOOGLE_SETTINGS), "defaultScope", "syncMode", ...Object.keys(VERIFIED_ADDRESS_ONLY)];
 
 /**
  * Keycloak's built-in flow for the first login through a provider. No provider of the realm runs it: its review page
@@ -1010,9 +1017,9 @@ const GOOGLE_OFF: Readonly<Record<string, string>> = {
 /**
  * Google login: one provider, Google, on the login page next to the password form, with its client from the
  * environment. trustEmail makes an address that Google has verified count as verified here, so a Google user needs no
- * verification mail. The first login of a Google user runs the realm's own first-login flow; the file leaves
- * Keycloak's flow of that purpose alone, and no flow of the file links silently. The provider's one mapper names its
- * users by Google's id.
+ * verification mail; a login with any other address is refused. The first login of a Google user runs the realm's own
+ * first-login flow; the file leaves Keycloak's flow of that purpose alone, and no flow of the file links silently. The
+ * provider's one mapper names its users by Google's id.
  */
 function checkGoogleLogin(realm: Realm, problems: string[]): void {
   const providers = list(realm["identityProviders"]);
@@ -1058,6 +1065,11 @@ function checkGoogleLogin(realm: Realm, problems: string[]): void {
   }
   if (config["syncMode"] !== GOOGLE_SYNC_MODE) {
     problems.push(`${where}: config.syncMode must be "${GOOGLE_SYNC_MODE}" (FORCE would overwrite the account's address from Google at every login; has: ${shown(config["syncMode"])})`);
+  }
+  for (const [key, value] of Object.entries(VERIFIED_ADDRESS_ONLY)) {
+    if (config[key] !== value) {
+      problems.push(`${where}: config.${key} must be "${value}" (an address Google has not verified would get an account, which its owner's click on the mailed link verifies for somebody else; has: ${shown(config[key])})`);
+    }
   }
   for (const key of Object.keys(config).filter((name) => !GOOGLE_CONFIG_KEYS.includes(name))) {
     problems.push(`${where}: config.${key} is not allowed (only ${GOOGLE_CONFIG_KEYS.join(", ")})`);

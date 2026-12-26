@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { DockerComposeEnvironment, Wait } from "testcontainers";
 import type { StartedDockerComposeEnvironment } from "testcontainers";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { EMAIL_CHANGE_WARNING, GOOGLE_USERNAME_TEMPLATE, VERIFICATION_MAIL_WARNING } from "../../src/realm-check.js";
+import { EMAIL_CHANGE_WARNING, GOOGLE_USERNAME_TEMPLATE, VERIFICATION_MAIL_WARNING, VERIFIED_ADDRESS_ONLY } from "../../src/realm-check.js";
 
 // Starts compose.yaml (the image built from the Dockerfile, with its database and the mail catcher) and checks what
 // the services rely on.
@@ -574,12 +574,12 @@ describe("a first login through an identity provider", () => {
   const clientId = `it-provider-${id}`;
   const AT_PROVIDER = { clientSecret: "stand-in-local-secret", password: "Provider-login-1234" }; // hooks:allow local test values
 
-  /** A person as the provider knows them, with an address it has verified; returns the provider's id of the person. */
-  const providerUser = async (username: string, email: string): Promise<string> => {
+  /** A person as the provider knows them, by default with an address it has verified; returns the provider's id of the person. */
+  const providerUser = async (username: string, email: string, emailVerified = true): Promise<string> => {
     const created = await api(await masterToken(), "POST", `${BASE}/admin/realms/${upstream}/users`, {
       username,
       email,
-      emailVerified: true,
+      emailVerified,
       firstName: "Vera",
       lastName: "Novak",
       enabled: true,
@@ -630,6 +630,7 @@ describe("a first login through an identity provider", () => {
         useJwksUrl: "true",
         defaultScope: "openid email profile",
         syncMode: "IMPORT",
+        ...VERIFIED_ADDRESS_ONLY,
       },
     });
     expect(provider.status).toBe(201);
@@ -644,7 +645,7 @@ describe("a first login through an identity provider", () => {
     const google = (await api(admin, "GET", "/identity-provider/instances/google")).json as Json;
     expect(google).toMatchObject({ alias: "google", providerId: "google", enabled: true, trustEmail: true, storeToken: false });
     expect(google["hideOnLogin"]).not.toBe(true);
-    expect(google["config"]).toMatchObject({ clientId: "chance-local-placeholder.apps.googleusercontent.com", defaultScope: "openid email profile", syncMode: "IMPORT" });
+    expect(google["config"]).toMatchObject({ clientId: "chance-local-placeholder.apps.googleusercontent.com", defaultScope: "openid email profile", syncMode: "IMPORT", ...VERIFIED_ADDRESS_ONLY });
     expect(google["config"]["clientSecret"]).toBe("**********");
     const mappers = (await api(admin, "GET", "/identity-provider/instances/google/mappers")).json as Json[];
     expect(mappers.map((mapper) => [mapper["identityProviderMapper"], mapper["config"]])).toEqual([
@@ -683,6 +684,32 @@ describe("a first login through an identity provider", () => {
     expect(user).toMatchObject({ username: `${alias}.${providerId}`, email: address, emailVerified: true, firstName: "Vera", lastName: "Novak" });
     expect(user?.["requiredActions"]).toEqual([]);
     expect(await linksOf(user?.["id"] as string)).toEqual([alias]);
+  });
+
+  it("refuses a login whose address the provider has not verified, before it makes an account, sends a mail or finds the owner's", async () => {
+    const admin = await masterToken();
+    const accountsOf = async (address: string): Promise<Json[]> => (await api(admin, "GET", `/users?email=${encodeURIComponent(address)}&exact=true`)).json as Json[];
+    const free = `free-${randomUUID().slice(0, 8)}`;
+    await providerUser(free, `${free}@example.com`, false);
+    const taken = `taken-${randomUUID().slice(0, 8)}`;
+    const owner = await createUser(admin, taken);
+    await providerUser(`claims-${taken}`, `${taken}@example.com`, false);
+
+    for (const name of [free, `claims-${taken}`]) {
+      const open = browser();
+      const refused = await loginAtProvider(open, name);
+      expect(refused.status, name).toBe(502);
+      expect(refused.html, name).toContain("The e-mail address of that account is not confirmed there");
+      expect(refused.html, name).not.toContain("Account already exists");
+      expect((await open(authorizeUrl(clientId))).status, name).toBe(200);
+    }
+    expect(await accountsOf(`${free}@example.com`)).toEqual([]);
+    expect((await accountsOf(`${taken}@example.com`)).map((user) => user["id"])).toEqual([owner]);
+    expect(await linksOf(owner)).toEqual([]);
+
+    // The address is still free for the person it belongs to, and the only mail to it is about their own sign-up.
+    await signUp(browser(), free);
+    expect(await mailsTo(`${free}@example.com`)).toHaveLength(1);
   });
 
   it("gives a person their own account although somebody else holds the name the provider knows them by", async () => {
