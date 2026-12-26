@@ -1,9 +1,9 @@
-import { createHmac, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { DockerComposeEnvironment, Wait } from "testcontainers";
 import type { StartedDockerComposeEnvironment } from "testcontainers";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { EMAIL_CHANGE_WARNING, GOOGLE_USERNAME_TEMPLATE, VERIFICATION_MAIL_WARNING } from "../../src/realm-check.js";
+import { EMAIL_CHANGE_WARNING, GOOGLE_USERNAME_TEMPLATE, TENANTS_ADMIN_ROLES, VERIFICATION_MAIL_WARNING, VERIFIED_ADDRESS_ONLY } from "../../src/realm-check.js";
 
 // Starts compose.yaml (the image built from the Dockerfile, with its database and the mail catcher) and checks what
 // the services rely on.
@@ -172,11 +172,11 @@ async function browserClient(clientId: string): Promise<void> {
   expect(created.status).toBe(201);
 }
 
-/** The same with the web client's scopes and audience mapper, so its tokens carry what the web app's carry. */
+/** The same with the web client's scopes, audience mapper and lack of full scope, so its tokens carry what the web app's do, but no role. */
 async function clientLikeWeb(clientId: string, flows: Json = { standardFlowEnabled: true, redirectUris: [REDIRECT_URI] }): Promise<void> {
   const realm = JSON.parse(readFileSync(new URL("../../realm/chance-realm.json", import.meta.url), "utf8")) as Json;
   const web = (realm["clients"] as Json[]).find((client) => client["clientId"] === "web") ?? {};
-  const client = { clientId, publicClient: true, ...flows, defaultClientScopes: web["defaultClientScopes"], protocolMappers: web["protocolMappers"] };
+  const client = { clientId, publicClient: true, ...flows, defaultClientScopes: web["defaultClientScopes"], protocolMappers: web["protocolMappers"], fullScopeAllowed: web["fullScopeAllowed"] };
   expect((await api(await masterToken(), "POST", "/clients", client)).status).toBe(201);
 }
 
@@ -461,6 +461,109 @@ describe("sign-up", () => {
   });
 });
 
+describe("a password reset", () => {
+  const OLD = "Integration-test-1";
+  const CHOSEN = "Chosen-after-reset-1"; // hooks:allow local test value
+
+  /** A user of a test's own with a client to sign in to. */
+  const someone = async (prefix: string) => {
+    const username = `${prefix}-${randomUUID().slice(0, 8)}`;
+    await createUser(await masterToken(), username);
+    const clientId = `it-${username}`;
+    await browserClient(clientId);
+    return { username, clientId };
+  };
+  type Someone = Awaited<ReturnType<typeof someone>>;
+
+  /** The refresh token of a sign-in with the old password in that browser. */
+  const enter = async (open: Browser, { username, clientId }: Someone): Promise<string> =>
+    (await redeem(clientId, (await signIn(open, authorizeUrl(clientId), username, OLD)).location))["refresh_token"] as string;
+
+  /** Whether that browser still gets a code without any page. */
+  const isIn = async (open: Browser, { clientId }: Someone): Promise<boolean> => (await open(authorizeUrl(clientId))).status === 302;
+
+  /** "Forgot Password?" on the login page, up to the mail. */
+  const askForReset = async (open: Browser, { username, clientId }: Someone): Promise<void> => {
+    const login = await open(authorizeUrl(clientId));
+    const forgot = /href="([^"]*\/login-actions\/reset-credentials[^"]*)"/.exec(login.html)?.[1]?.replaceAll("&amp;", "&") ?? "";
+    const form = await open(new URL(forgot, BASE).href);
+    await follow(open, await open(formAction(form.html), { username }));
+  };
+
+  /** The same and the mailed link, up to the page that asks for the new password. */
+  const followResetLink = async (open: Browser, person: Someone): Promise<Page> => {
+    await askForReset(open, person);
+    const { link } = await mailedLink(`${person.username}@example.com`);
+    const page = await follow(open, await open(link));
+    expect(page.html).toMatch(/id="password-new"/);
+    return page;
+  };
+
+  const boxOn = (page: Page): string => /<input[^>]*name="logout-sessions"[^>]*>/.exec(page.html)?.[0] ?? "";
+
+  it("runs the realm's own flow", async () => {
+    const admin = await masterToken();
+    expect(((await api(admin, "GET", "")).json as Json)["resetCredentialsFlow"]).toBe("chance reset credentials");
+    const steps = (await api(admin, "GET", `/authentication/flows/${encodeURIComponent("chance reset credentials")}/executions`)).json as Json[];
+    expect(steps.map((step) => [step["level"], step["providerId"] ?? step["displayName"], step["requirement"]])).toEqual([
+      [0, "reset-credentials-choose-user", "REQUIRED"],
+      [0, "reset-credential-email", "REQUIRED"],
+      [0, "user-session-limits", "REQUIRED"],
+      [0, "reset-password", "REQUIRED"],
+      [0, "chance reset credentials second factor", "CONDITIONAL"],
+      [1, "conditional-user-configured", "REQUIRED"],
+      [1, "reset-otp", "REQUIRED"],
+    ]);
+    const limits = steps.find((step) => step["providerId"] === "user-session-limits")?.["authenticationConfig"] as string;
+    expect(((await api(admin, "GET", `/authentication/config/${limits}`)).json as Json)["config"]).toEqual({ userRealmLimit: "1", userClientLimit: "0", behavior: "Terminate oldest session" });
+  });
+
+  it("ends every session the account had, whatever the page of the new password sends", async () => {
+    const person = await someone("reset");
+    const [first, second, own] = [browser(), browser(), browser()];
+    const refreshTokens = [await enter(first, person), await enter(second, person)];
+    expect([await isIn(first, person), await isIn(second, person)]).toEqual([true, true]);
+
+    const page = await followResetLink(own, person);
+    // The box left out, as a browser sends it unticked.
+    const back = await follow(own, await own(formAction(page.html), { "password-new": CHOSEN, "password-confirm": CHOSEN }));
+    expect(back.location).toMatch(/^http:\/\/localhost:5173\/auth\/callback\?.*code=/);
+
+    expect([await isIn(first, person), await isIn(second, person), await isIn(own, person)]).toEqual([false, false, true]);
+    for (const refreshToken of refreshTokens) {
+      await expect(tokensFor("chance", { grant_type: "refresh_token", client_id: person.clientId, refresh_token: refreshToken })).rejects.toThrow("invalid_grant");
+    }
+    const refused = await signIn(browser(), authorizeUrl(person.clientId), person.username, OLD);
+    expect(refused.html).toContain("Invalid username or password.");
+  });
+
+  it.each([
+    ["signs out whoever used the old password after the link was followed", true],
+    ["leaves them signed in only when the person takes the tick away", false],
+  ])("%s", async (_name, asServed) => {
+    const person = await someone("late");
+    const [late, own] = [browser(), browser()];
+    const page = await followResetLink(own, person);
+    await enter(late, person);
+    expect(await isIn(late, person)).toBe(true);
+
+    expect(boxOn(page)).toMatch(/\schecked\b/);
+    const box: Record<string, string> = asServed ? { "logout-sessions": "on" } : {};
+    await follow(own, await own(formAction(page.html), { "password-new": CHOSEN, "password-confirm": CHOSEN, ...box }));
+    expect(await isIn(late, person)).toBe(!asServed);
+    expect(await isIn(own, person)).toBe(true);
+  });
+
+  it("ends no session while nobody has followed the link", async () => {
+    const person = await someone("asked");
+    const signedIn = browser();
+    await enter(signedIn, person);
+    await askForReset(browser(), person);
+    expect(await mailsTo(`${person.username}@example.com`)).toHaveLength(1);
+    expect(await isIn(signedIn, person)).toBe(true);
+  });
+});
+
 describe("a first login through an identity provider", () => {
   // Google cannot be driven from a test. A second realm of this Keycloak stands in for it, as an OpenID Connect
   // provider added to the realm afterwards: it names no first-login flow and so runs the realm's own, and it gets
@@ -471,12 +574,12 @@ describe("a first login through an identity provider", () => {
   const clientId = `it-provider-${id}`;
   const AT_PROVIDER = { clientSecret: "stand-in-local-secret", password: "Provider-login-1234" }; // hooks:allow local test values
 
-  /** A person as the provider knows them, with an address it has verified; returns the provider's id of the person. */
-  const providerUser = async (username: string, email: string): Promise<string> => {
+  /** A person as the provider knows them, by default with an address it has verified; returns the provider's id of the person. */
+  const providerUser = async (username: string, email: string, emailVerified = true): Promise<string> => {
     const created = await api(await masterToken(), "POST", `${BASE}/admin/realms/${upstream}/users`, {
       username,
       email,
-      emailVerified: true,
+      emailVerified,
       firstName: "Vera",
       lastName: "Novak",
       enabled: true,
@@ -527,6 +630,7 @@ describe("a first login through an identity provider", () => {
         useJwksUrl: "true",
         defaultScope: "openid email profile",
         syncMode: "IMPORT",
+        ...VERIFIED_ADDRESS_ONLY,
       },
     });
     expect(provider.status).toBe(201);
@@ -541,7 +645,7 @@ describe("a first login through an identity provider", () => {
     const google = (await api(admin, "GET", "/identity-provider/instances/google")).json as Json;
     expect(google).toMatchObject({ alias: "google", providerId: "google", enabled: true, trustEmail: true, storeToken: false });
     expect(google["hideOnLogin"]).not.toBe(true);
-    expect(google["config"]).toMatchObject({ clientId: "chance-local-placeholder.apps.googleusercontent.com", defaultScope: "openid email profile", syncMode: "IMPORT" });
+    expect(google["config"]).toMatchObject({ clientId: "chance-local-placeholder.apps.googleusercontent.com", defaultScope: "openid email profile", syncMode: "IMPORT", ...VERIFIED_ADDRESS_ONLY });
     expect(google["config"]["clientSecret"]).toBe("**********");
     const mappers = (await api(admin, "GET", "/identity-provider/instances/google/mappers")).json as Json[];
     expect(mappers.map((mapper) => [mapper["identityProviderMapper"], mapper["config"]])).toEqual([
@@ -580,6 +684,32 @@ describe("a first login through an identity provider", () => {
     expect(user).toMatchObject({ username: `${alias}.${providerId}`, email: address, emailVerified: true, firstName: "Vera", lastName: "Novak" });
     expect(user?.["requiredActions"]).toEqual([]);
     expect(await linksOf(user?.["id"] as string)).toEqual([alias]);
+  });
+
+  it("refuses a login whose address the provider has not verified, before it makes an account, sends a mail or finds the owner's", async () => {
+    const admin = await masterToken();
+    const accountsOf = async (address: string): Promise<Json[]> => (await api(admin, "GET", `/users?email=${encodeURIComponent(address)}&exact=true`)).json as Json[];
+    const free = `free-${randomUUID().slice(0, 8)}`;
+    await providerUser(free, `${free}@example.com`, false);
+    const taken = `taken-${randomUUID().slice(0, 8)}`;
+    const owner = await createUser(admin, taken);
+    await providerUser(`claims-${taken}`, `${taken}@example.com`, false);
+
+    for (const name of [free, `claims-${taken}`]) {
+      const open = browser();
+      const refused = await loginAtProvider(open, name);
+      expect(refused.status, name).toBe(502);
+      expect(refused.html, name).toContain("The e-mail address of that account is not confirmed there");
+      expect(refused.html, name).not.toContain("Account already exists");
+      expect((await open(authorizeUrl(clientId))).status, name).toBe(200);
+    }
+    expect(await accountsOf(`${free}@example.com`)).toEqual([]);
+    expect((await accountsOf(`${taken}@example.com`)).map((user) => user["id"])).toEqual([owner]);
+    expect(await linksOf(owner)).toEqual([]);
+
+    // The address is still free for the person it belongs to, and the only mail to it is about their own sign-up.
+    await signUp(browser(), free);
+    expect(await mailsTo(`${free}@example.com`)).toHaveLength(1);
   });
 
   it("gives a person their own account although somebody else holds the name the provider knows them by", async () => {
@@ -914,12 +1044,10 @@ describe("the payments service account", () => {
   it("gets a token by client credentials with the audience chance and nothing that grants rights", async () => {
     const token = claims(await paymentsToken());
 
-    expect(token).toMatchObject({ iss: `${BASE}/realms/chance`, azp: "payments" });
-    expect([token["aud"]].flat()).toContain("chance");
-    // No role of ours and no admin right: trading tells it apart from a user and from the tenants account.
-    const roles = (token["realm_access"]?.["roles"] ?? []) as string[];
-    for (const role of ["platform-admin", "tenant-admin", "trader"]) expect(roles).not.toContain(role);
-    expect(Object.keys(token["resource_access"] ?? {})).not.toContain("realm-management");
+    expect(token).toMatchObject({ iss: `${BASE}/realms/chance`, azp: "payments", aud: "chance" });
+    // No role at all: trading tells it apart from a user and from the tenants account.
+    expect(token["realm_access"]).toBeUndefined();
+    expect(token["resource_access"]).toBeUndefined();
     expect(String(token["scope"]).split(" ")).not.toContain("kc-admin-api");
     expect(token["organization"]).toBeUndefined();
   });
@@ -961,21 +1089,67 @@ describe("the market-maker, markets and tenants-markets service accounts", () =>
     ["market-maker", LOCAL.marketMakerSecret],
     ["markets", LOCAL.marketsSecret],
     ["tenants-markets", LOCAL.tenantsMarketsSecret],
-  ])("%s gets a token with the audience chance, no role of ours and no admin right", async (clientId, secret) => {
+  ])("%s gets a token with the audience chance and no role", async (clientId, secret) => {
     const raw = await tokenFor("chance", { grant_type: "client_credentials", client_id: clientId, client_secret: secret });
     const token = claims(raw);
     // The callee tells these apart by azp: trading admits markets and the market maker, markets admits tenants-markets.
-    expect(token["azp"]).toBe(clientId);
-    expect([token["aud"]].flat()).toContain("chance");
-    const roles = (token["realm_access"]?.["roles"] ?? []) as string[];
-    for (const role of ["platform-admin", "tenant-admin", "trader"]) expect(roles).not.toContain(role);
-    expect(Object.keys(token["resource_access"] ?? {})).not.toContain("realm-management");
-    expect(token["organization"]).toBeUndefined();
+    expect(token).toMatchObject({ azp: clientId, aud: "chance" });
+    for (const claim of ["realm_access", "resource_access", "organization"]) expect(token[claim], claim).toBeUndefined();
     expect([401, 403]).toContain((await api(raw, "GET", "/organizations")).status);
   });
 
-  it("leaves the audience chance out of the tenants token, so no service accepts it", async () => {
-    expect([claims(await tenantsToken())["aud"]].flat()).not.toContain("chance");
+  it("leaves the audience chance out of the tenants token, so no service accepts it, and its admin roles in", async () => {
+    const token = claims(await tenantsToken());
+    expect([token["aud"]].flat()).not.toContain("chance");
+    expect(token["realm_access"]).toBeUndefined();
+    // view-users brings query-groups along.
+    expect(Object.keys(token["resource_access"])).toEqual(["realm-management"]);
+    expect([...token["resource_access"]["realm-management"]["roles"]].sort()).toEqual([...TENANTS_ADMIN_ROLES, "query-groups"].sort());
+  });
+});
+
+describe("the web app's access token", () => {
+  const PASSWORD = "Integration-test-1"; // hooks:allow local test value
+  const ACCOUNT_API = `${BASE}/realms/chance/account`;
+
+  /** The access token of a sign-in with PKCE, for the web app or for Keycloak's account console. */
+  const tokenThrough = async (open: Browser, clientId: string, redirectUri: string, scope: string, username: string): Promise<string> => {
+    const verifier = randomUUID() + randomUUID();
+    const challenge = createHash("sha256").update(verifier).digest("base64url");
+    const login = await open(authorizeUrl(clientId, { redirect_uri: redirectUri, scope, code_challenge: challenge, code_challenge_method: "S256" }));
+    // Not followed: the console is a page of this Keycloak, and it would spend the code.
+    const back = await open(formAction(login.html), { username, password: PASSWORD });
+    const code = new URL(back.location ?? redirectUri).searchParams.get("code") ?? "";
+    return tokenFor("chance", { grant_type: "authorization_code", client_id: clientId, code, redirect_uri: redirectUri, code_verifier: verifier });
+  };
+  const readAccount = async (token: string): Promise<number> => (await fetch(ACCOUNT_API, { headers: { authorization: `Bearer ${token}`, accept: "application/json" } })).status;
+
+  it("carries platform-admin for a platform admin and no other role, and is no token for the account API", async () => {
+    const admin = await masterToken();
+    const plain = `plain-${randomUUID().slice(0, 8)}`;
+    await createUser(admin, plain);
+    const operator = `operator-${randomUUID().slice(0, 8)}`;
+    const operatorId = await createUser(admin, operator);
+    const role = (await api(admin, "GET", "/roles/platform-admin")).json;
+    expect((await api(admin, "POST", `/users/${operatorId}/role-mappings/realm`, [role])).status).toBe(204);
+
+    for (const [username, realmAccess] of [
+      [plain, undefined],
+      [operator, { roles: ["platform-admin"] }],
+    ] as const) {
+      const token = await tokenThrough(browser(), "web", REDIRECT_URI, SIGN_IN_SCOPE, username);
+      const says = claims(token);
+      expect(says, username).toMatchObject({ aud: "chance", azp: "web", email: `${username}@example.com`, email_verified: true, preferred_username: username });
+      expect(says["realm_access"], username).toEqual(realmAccess);
+      expect(says["resource_access"], username).toBeUndefined();
+      expect(await readAccount(token), username).toBe(401);
+    }
+  });
+
+  it("leaves the account console its own way in", async () => {
+    const username = `console-${randomUUID().slice(0, 8)}`;
+    await createUser(await masterToken(), username);
+    expect(await readAccount(await tokenThrough(browser(), "account-console", `${ACCOUNT_API}/`, "openid", username))).toBe(200);
   });
 });
 
@@ -1017,11 +1191,10 @@ describe("a member's access token", () => {
     const token = await tokenIn(tenantId);
     expect(token["iss"]).toBe(`${BASE}/realms/chance`);
     expect(token["sub"]).toBe(userId);
-    expect([token["aud"]].flat()).toContain("chance");
-    // The requested organization and no other, with the member's group there; no tenant role among the realm roles.
+    expect(token["aud"]).toBe("chance");
+    // The requested organization and no other, with the member's group there; the tenant role is no realm role.
     expect(token["organization"]).toEqual({ [tenantId]: { groups: ["/trader"] } });
-    const realmRoles = (token["realm_access"]?.["roles"] ?? []) as string[];
-    for (const role of ["trader", "tenant-admin", "platform-admin"]) expect(realmRoles).not.toContain(role);
+    expect(token["realm_access"]).toBeUndefined();
 
     expect((await tokenIn(otherTenant))["organization"]).toEqual({ [otherTenant]: { groups: ["/tenant-admin"] } });
   });

@@ -4,7 +4,7 @@
 
 export type Realm = Record<string, unknown>;
 
-/** The realm role the services check (plan section 3). The tenant role is a group of the organization (token contract v2). */
+/** The realm role the services check. The tenant role is a group of the organization (token contract v2). */
 export const REALM_ROLES = ["platform-admin"] as const;
 
 /**
@@ -17,8 +17,9 @@ export const RETIRED_ROLES: readonly string[] = ["tenant-admin", "trader"];
 export const API_AUDIENCE = "chance";
 
 /**
- * The login theme in themes/. It changes one page of Keycloak's: the organization picker shows each organization's
- * readable name and marks a suspended one, where Keycloak's own shows the tenant id and nothing else.
+ * The login theme in themes/. It changes two things of Keycloak's: the organization picker shows each organization's
+ * readable name and marks a suspended one, where Keycloak's own shows the tenant id and nothing else, and the box
+ * "Sign out from other devices" is ticked where a new password or second factor is set.
  */
 export const LOGIN_THEME = "chance";
 
@@ -63,6 +64,16 @@ export const TOKEN_CLIENTS: Readonly<Record<string, string>> = {
 export const REALM_CLIENTS: readonly string[] = ["web", "tenants", ...Object.keys(TOKEN_CLIENTS)];
 
 /**
+ * The roles a client's tokens may carry, as far as the user has them ("scopeMappings" for realm roles,
+ * "clientScopeMappings" for the roles of a client). A client that is not named here has none. Its tokens still name the
+ * user, the audience and the organization; those do not come from roles.
+ */
+export const ROLES_IN_TOKENS: Readonly<Record<string, readonly string[]>> = {
+  web: REALM_ROLES,
+  tenants: TENANTS_ADMIN_ROLES.map((role) => `realm-management/${role}`),
+};
+
+/**
  * The mail server of the verification mails: the keys of the realm's "smtpServer" that differ between a local mail
  * catcher (plain SMTP, no login) and a real relay, each with the setting it reads. Keycloak takes only the string
  * "true" as on for ssl, starttls and auth.
@@ -82,14 +93,28 @@ const SMTP_FIXED_KEYS = ["fromDisplayName"];
 /** A literal here would be a relay's address or login in a tracked file. */
 const SMTP_PRIVATE_KEYS = ["host", "user", "password"];
 
-/** Keycloak's built-in flow behind "Forgot Password?": it mails the account's address a link that sets a new password. */
+/**
+ * Keycloak's built-in flow behind "Forgot Password?": it mails the account's address a link that sets a new password,
+ * and leaves everybody signed in who was, unless the person ticks a box on the page of the new password.
+ */
 export const RESET_CREDENTIALS_FLOW = "reset credentials";
+/**
+ * The realm's own flow has the same steps and one more: after the mailed link every session of the account ends. A
+ * reset is what somebody does who fears that another person is in.
+ */
+export const CHANCE_RESET_CREDENTIALS_FLOW = "chance reset credentials";
+const END_SESSIONS_STEP = "user-session-limits";
+/** In this order: a link nobody followed must end no session. */
+const RESET_STEPS = ["reset-credentials-choose-user", "reset-credential-email", END_SESSIONS_STEP, "reset-password"];
+const RESET_SECOND_FACTOR_STEPS = ["conditional-user-configured", "reset-otp"];
+/** Keycloak ends as many of the oldest sessions as it takes to stay within the limit with the login that follows. */
+const END_SESSIONS_SETTINGS: Readonly<Record<string, string>> = { userRealmLimit: "1", behavior: "Terminate oldest session" };
 
 /**
  * Google as a second way to log in, next to the password (identity brokering). The OAuth client is made in the Google
  * Cloud Console at deploy, so its id and secret come from the environment. Keycloak's provider "google" knows Google's
- * endpoints and issuer itself and fails the import on another issuer, so the config holds the client, the scopes and
- * the sync mode and nothing else.
+ * endpoints and issuer itself and fails the import on another issuer, so the config holds the client, the scopes, the
+ * sync mode and the claim every login needs, and nothing else.
  */
 export const GOOGLE_PROVIDER = "google";
 export const GOOGLE_SETTINGS: Readonly<Record<string, string>> = {
@@ -99,7 +124,14 @@ export const GOOGLE_SETTINGS: Readonly<Record<string, string>> = {
 export const GOOGLE_SCOPES: readonly string[] = ["openid", "email", "profile"];
 /** The profile comes from Google at the first login only; FORCE would overwrite the account's address at every login. */
 const GOOGLE_SYNC_MODE = "IMPORT";
-const GOOGLE_CONFIG_KEYS = [...Object.keys(GOOGLE_SETTINGS), "defaultScope", "syncMode"];
+/**
+ * Keycloak's "essential claim": a login whose ID token does not hold it ends before any account is made or found.
+ * Without it, an address Google has not verified gets an account that waits for the mailed link. The owner of the
+ * address who follows that link proves it for whoever made the account, and is not asked for a password, because an
+ * account from a provider needs none.
+ */
+export const VERIFIED_ADDRESS_ONLY: Readonly<Record<string, string>> = { filteredByClaim: "true", claimFilterName: "email_verified", claimFilterValue: "true" };
+const GOOGLE_CONFIG_KEYS = [...Object.keys(GOOGLE_SETTINGS), "defaultScope", "syncMode", ...Object.keys(VERIFIED_ADDRESS_ONLY)];
 
 /**
  * Keycloak's built-in flow for the first login through a provider. No provider of the realm runs it: its review page
@@ -592,6 +624,34 @@ function checkAdminClientsCarryNoAudience(realm: Realm, problems: string[]): voi
 }
 
 /**
+ * No client has Keycloak's "Full scope allowed", which is on unless the file says otherwise and puts every role of the
+ * user into every token. All users have the roles of Keycloak's account API, so each service that is sent a user's
+ * token could use it there: change the person's name, or take away their Google login. What a client's tokens carry
+ * instead is mapped role by role, and exactly as ROLES_IN_TOKENS says.
+ */
+function checkRolesInTokens(realm: Realm, problems: string[]): void {
+  for (const one of list(realm["clients"]).filter(isRecord)) {
+    if (one["fullScopeAllowed"] !== false) {
+      problems.push(`${shown(one["clientId"])}: fullScopeAllowed must be false (its tokens would carry every role of the user, those of Keycloak's account API included; has: ${shown(one["fullScopeAllowed"])})`);
+    }
+  }
+  const ofClients = isRecord(realm["clientScopeMappings"]) ? Object.entries(realm["clientScopeMappings"]) : [];
+  const mapped = [["", realm["scopeMappings"]] as const, ...ofClients.map(([owner, mappings]) => [`${owner}/`, mappings] as const)].flatMap(([owner, mappings]) =>
+    list(mappings)
+      .filter(isRecord)
+      .flatMap((mapping) => strings(mapping["roles"]).map((role) => ({ holder: shown(mapping["client"] ?? mapping["clientScope"]), role: `${owner}${role}` }))),
+  );
+  for (const { holder, role } of mapped) {
+    if (!ROLES_IN_TOKENS[holder]?.includes(role)) problems.push(`${holder}: its tokens must not carry the role ${role} (no scope mapping for it)`);
+  }
+  for (const [holder, roles] of Object.entries(ROLES_IN_TOKENS)) {
+    for (const role of roles.filter((wanted) => !mapped.some((one) => one.holder === holder && one.role === wanted))) {
+      problems.push(`${holder}: a scope mapping for the role ${role} is missing (its tokens would not carry it, also for a user who has it)`);
+    }
+  }
+}
+
+/**
  * Anyone may register with any address, so an address counts only after its owner followed the mailed link: verifyEmail
  * on, and a mail server whose host, port, sender, encryption and login all come from the environment.
  */
@@ -824,7 +884,8 @@ function checkDescriptions(realm: Realm, problems: string[]): void {
 
 /**
  * Whoever signs up chooses a password and may forget it: "Forgot Password?" mails the account's address a link that
- * sets a new one, which replaces the old. The flow behind it stays Keycloak's own, whose only proof is that link.
+ * sets a new one, which replaces the old. The realm's own flow asks for that link, ends every session of the account
+ * and only then has a new password chosen.
  */
 function checkPasswordReset(realm: Realm, problems: string[]): void {
   // Without sign-up an admin creates every account and resets its password too.
@@ -833,11 +894,35 @@ function checkPasswordReset(realm: Realm, problems: string[]): void {
     problems.push("resetPasswordAllowed must be true while people sign up themselves (a forgotten password would otherwise need an admin)");
   }
   const bound = realm["resetCredentialsFlow"];
-  if (bound !== undefined && bound !== RESET_CREDENTIALS_FLOW) {
-    problems.push(`resetCredentialsFlow must be Keycloak's "${RESET_CREDENTIALS_FLOW}" or left out (has: ${shown(bound)})`);
+  if (bound !== CHANCE_RESET_CREDENTIALS_FLOW) {
+    problems.push(`resetCredentialsFlow must be "${CHANCE_RESET_CREDENTIALS_FLOW}" (Keycloak's own flow leaves the account's other sessions signed in; has: ${shown(bound)})`);
   }
   if (flowNamed(realm, RESET_CREDENTIALS_FLOW)) {
-    problems.push(`authentication flow "${RESET_CREDENTIALS_FLOW}": must not be defined in the file (an import would replace Keycloak's flow, which resets a password only through the mailed link)`);
+    problems.push(`authentication flow "${RESET_CREDENTIALS_FLOW}": must not be defined in the file (it would stand in for Keycloak's flow of that name; the realm's own is "${CHANCE_RESET_CREDENTIALS_FLOW}")`);
+  }
+  const where = `reset flow "${CHANCE_RESET_CREDENTIALS_FLOW}"`;
+  const top = flowNamed(realm, CHANCE_RESET_CREDENTIALS_FLOW);
+  if (top?.["topLevel"] !== true || top["providerId"] !== "basic-flow") {
+    problems.push(`${where}: must be defined in the file as a top-level flow with providerId basic-flow`);
+    return;
+  }
+  const steps = stepsOf(realm, CHANCE_RESET_CREDENTIALS_FLOW, where, problems);
+  const known = [...RESET_STEPS, ...RESET_SECOND_FACTOR_STEPS];
+  for (const step of steps.filter((candidate) => !known.includes(candidate.authenticator))) {
+    problems.push(`${where}: the step ${step.authenticator} is not allowed (only ${known.join(", ")})`);
+  }
+  const required = RESET_STEPS.map((authenticator) => {
+    const [step, ...again] = steps.filter((candidate) => candidate.authenticator === authenticator);
+    return again.length === 0 && step?.via.length === 0 && step.requirement === "REQUIRED" && typeof step.priority === "number" ? step.priority : Number.NaN;
+  });
+  if (!required.every((priority, at) => priority > (required[at - 1] ?? -1))) {
+    problems.push(`${where}: its top-level steps are ${RESET_STEPS.join(", ")}, each once, REQUIRED and in this order (the mailed link is the only proof, and nothing happens before it)`);
+  }
+  const settings = settingsOf(realm, steps.find((step) => step.authenticator === END_SESSIONS_STEP)?.config);
+  for (const [key, value] of Object.entries(END_SESSIONS_SETTINGS)) {
+    if (settings[key] !== value) {
+      problems.push(`${where}: the step ${END_SESSIONS_STEP} needs ${key} "${value}" (whoever was signed in before the reset would otherwise stay, or the reset be refused; has: ${shown(settings[key])})`);
+    }
   }
 }
 
@@ -970,9 +1055,9 @@ const GOOGLE_OFF: Readonly<Record<string, string>> = {
 /**
  * Google login: one provider, Google, on the login page next to the password form, with its client from the
  * environment. trustEmail makes an address that Google has verified count as verified here, so a Google user needs no
- * verification mail. The first login of a Google user runs the realm's own first-login flow; the file leaves
- * Keycloak's flow of that purpose alone, and no flow of the file links silently. The provider's one mapper names its
- * users by Google's id.
+ * verification mail; a login with any other address is refused. The first login of a Google user runs the realm's own
+ * first-login flow; the file leaves Keycloak's flow of that purpose alone, and no flow of the file links silently. The
+ * provider's one mapper names its users by Google's id.
  */
 function checkGoogleLogin(realm: Realm, problems: string[]): void {
   const providers = list(realm["identityProviders"]);
@@ -1018,6 +1103,11 @@ function checkGoogleLogin(realm: Realm, problems: string[]): void {
   }
   if (config["syncMode"] !== GOOGLE_SYNC_MODE) {
     problems.push(`${where}: config.syncMode must be "${GOOGLE_SYNC_MODE}" (FORCE would overwrite the account's address from Google at every login; has: ${shown(config["syncMode"])})`);
+  }
+  for (const [key, value] of Object.entries(VERIFIED_ADDRESS_ONLY)) {
+    if (config[key] !== value) {
+      problems.push(`${where}: config.${key} must be "${value}" (an address Google has not verified would get an account, which its owner's click on the mailed link verifies for somebody else; has: ${shown(config[key])})`);
+    }
   }
   for (const key of Object.keys(config).filter((name) => !GOOGLE_CONFIG_KEYS.includes(name))) {
     problems.push(`${where}: config.${key} is not allowed (only ${GOOGLE_CONFIG_KEYS.join(", ")})`);
@@ -1097,6 +1187,7 @@ export function checkRealm(realm: Realm): string[] {
   checkUsers(realm, problems);
   checkPlatformAdmin(realm, problems);
   checkAdminClientsCarryNoAudience(realm, problems);
+  checkRolesInTokens(realm, problems);
   checkEmailVerification(realm, problems);
   checkRegistrationSetsPasswordAfterVerification(realm, problems);
   checkRequiredActions(realm, problems);
