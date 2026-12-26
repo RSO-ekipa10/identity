@@ -17,11 +17,13 @@ import {
   MAX_DESCRIPTION,
   MAX_LIFESPANS,
   PLATFORM_ADMIN,
+  REALM_CLIENTS,
   REALM_PLACEHOLDERS,
   REGISTRATION_FLOW,
   REQUIRED_ACTIONS,
   RESET_CREDENTIALS_FLOW,
   SMTP_SETTINGS,
+  TENANTS_ADMIN_ROLES,
   TOKEN_CLIENTS,
   UPDATE_EMAIL_LIFESPAN,
   VERIFICATION_MAIL_WARNING,
@@ -307,6 +309,37 @@ describe("the service accounts that only get tokens", () => {
   it.each(accounts.map(([id]) => id))("%s is missing", (id) => {
     expect(mutated((r) => (r["clients"] = r["clients"].filter((c: Json) => c["clientId"] !== id)))).toContain(`client "${id}" is missing`);
   });
+});
+
+describe("the roles in the tokens", () => {
+  const adminRoles = (r: Json): Json => r["clientScopeMappings"]["realm-management"][0];
+
+  it("are mapped one by one: platform-admin for the web app, the admin roles for tenants, none for the others", () => {
+    const r: Json = realm();
+    expect(r["clients"].map((c: Json) => [c["clientId"], c["fullScopeAllowed"]])).toEqual(REALM_CLIENTS.map((name) => [name, false]));
+    expect(r["scopeMappings"]).toEqual([{ client: "web", roles: ["platform-admin"] }]);
+    expect(r["clientScopeMappings"]).toEqual({ "realm-management": [{ client: "tenants", roles: TENANTS_ADMIN_ROLES }] });
+  });
+
+  it.each([...REALM_CLIENTS])("the check refuses full scope on %s, set or left to Keycloak's default", (name) => {
+    const problem = new RegExp(`^${name}: fullScopeAllowed must be false \\(its tokens would carry every role of the user, .*; has: (true|none)\\)$`);
+    expectProblem((r) => (clientOf(r, name)["fullScopeAllowed"] = true), problem);
+    expectProblem((r) => delete clientOf(r, name)["fullScopeAllowed"], problem);
+  });
+
+  const weakened: Weakening[] = [
+    ["the roles of the account API for the web app", (r) => (r["clientScopeMappings"]["account"] = [{ client: "web", roles: ["manage-account"] }]), /^web: its tokens must not carry the role account\/manage-account/],
+    ["an admin role for the web app", (r) => r["clientScopeMappings"]["realm-management"].push({ client: "web", roles: ["view-users"] }), /^web: its tokens must not carry the role realm-management\/view-users/],
+    ["offline tokens for the web app", (r) => r["scopeMappings"][0]["roles"].push("offline_access"), /^web: its tokens must not carry the role offline_access/],
+    ["one more admin role for tenants", (r) => adminRoles(r)["roles"].push("realm-admin"), /^tenants: its tokens must not carry the role realm-management\/realm-admin/],
+    ["platform-admin for a service", (r) => r["scopeMappings"].push({ client: "payments", roles: ["platform-admin"] }), /^payments: its tokens must not carry the role platform-admin/],
+    ["a role for every client with the organization scope", (r) => r["scopeMappings"].push({ clientScope: "chance-organization", roles: ["platform-admin"] }), /^chance-organization: its tokens must not carry the role platform-admin/],
+    ["a platform admin whose token does not say so", (r) => delete r["scopeMappings"], /^web: a scope mapping for the role platform-admin is missing/],
+    ["an admin role of tenants that its token lacks", (r) => adminRoles(r)["roles"].pop(), /^tenants: a scope mapping for the role realm-management\/view-realm is missing/],
+    ["no admin roles in the token of tenants", (r) => delete r["clientScopeMappings"], /^tenants: a scope mapping for the role realm-management\/manage-organizations is missing/],
+  ];
+
+  it.each(weakened)("the check refuses %s", (_name, change, expected) => expectProblem(change, expected));
 });
 
 describe("e-mail verification", () => {

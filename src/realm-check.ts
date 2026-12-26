@@ -64,6 +64,16 @@ export const TOKEN_CLIENTS: Readonly<Record<string, string>> = {
 export const REALM_CLIENTS: readonly string[] = ["web", "tenants", ...Object.keys(TOKEN_CLIENTS)];
 
 /**
+ * The roles a client's tokens may carry, as far as the user has them ("scopeMappings" for realm roles,
+ * "clientScopeMappings" for the roles of a client). A client that is not named here has none. Its tokens still name the
+ * user, the audience and the organization; those do not come from roles.
+ */
+export const ROLES_IN_TOKENS: Readonly<Record<string, readonly string[]>> = {
+  web: REALM_ROLES,
+  tenants: TENANTS_ADMIN_ROLES.map((role) => `realm-management/${role}`),
+};
+
+/**
  * The mail server of the verification mails: the keys of the realm's "smtpServer" that differ between a local mail
  * catcher (plain SMTP, no login) and a real relay, each with the setting it reads. Keycloak takes only the string
  * "true" as on for ssl, starttls and auth.
@@ -614,6 +624,34 @@ function checkAdminClientsCarryNoAudience(realm: Realm, problems: string[]): voi
 }
 
 /**
+ * No client has Keycloak's "Full scope allowed", which is on unless the file says otherwise and puts every role of the
+ * user into every token. All users have the roles of Keycloak's account API, so each service that is sent a user's
+ * token could use it there: change the person's name, or take away their Google login. What a client's tokens carry
+ * instead is mapped role by role, and exactly as ROLES_IN_TOKENS says.
+ */
+function checkRolesInTokens(realm: Realm, problems: string[]): void {
+  for (const one of list(realm["clients"]).filter(isRecord)) {
+    if (one["fullScopeAllowed"] !== false) {
+      problems.push(`${shown(one["clientId"])}: fullScopeAllowed must be false (its tokens would carry every role of the user, those of Keycloak's account API included; has: ${shown(one["fullScopeAllowed"])})`);
+    }
+  }
+  const ofClients = isRecord(realm["clientScopeMappings"]) ? Object.entries(realm["clientScopeMappings"]) : [];
+  const mapped = [["", realm["scopeMappings"]] as const, ...ofClients.map(([owner, mappings]) => [`${owner}/`, mappings] as const)].flatMap(([owner, mappings]) =>
+    list(mappings)
+      .filter(isRecord)
+      .flatMap((mapping) => strings(mapping["roles"]).map((role) => ({ holder: shown(mapping["client"] ?? mapping["clientScope"]), role: `${owner}${role}` }))),
+  );
+  for (const { holder, role } of mapped) {
+    if (!ROLES_IN_TOKENS[holder]?.includes(role)) problems.push(`${holder}: its tokens must not carry the role ${role} (no scope mapping for it)`);
+  }
+  for (const [holder, roles] of Object.entries(ROLES_IN_TOKENS)) {
+    for (const role of roles.filter((wanted) => !mapped.some((one) => one.holder === holder && one.role === wanted))) {
+      problems.push(`${holder}: a scope mapping for the role ${role} is missing (its tokens would not carry it, also for a user who has it)`);
+    }
+  }
+}
+
+/**
  * Anyone may register with any address, so an address counts only after its owner followed the mailed link: verifyEmail
  * on, and a mail server whose host, port, sender, encryption and login all come from the environment.
  */
@@ -1149,6 +1187,7 @@ export function checkRealm(realm: Realm): string[] {
   checkUsers(realm, problems);
   checkPlatformAdmin(realm, problems);
   checkAdminClientsCarryNoAudience(realm, problems);
+  checkRolesInTokens(realm, problems);
   checkEmailVerification(realm, problems);
   checkRegistrationSetsPasswordAfterVerification(realm, problems);
   checkRequiredActions(realm, problems);

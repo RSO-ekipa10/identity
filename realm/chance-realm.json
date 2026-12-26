@@ -321,6 +321,7 @@
       "standardFlowEnabled": true,
       "implicitFlowEnabled": false,
       "directAccessGrantsEnabled": false,
+      "fullScopeAllowed": false,
       "serviceAccountsEnabled": false,
       "frontchannelLogout": true,
       "rootUrl": "${CHANCE_WEB_URL}",
@@ -360,6 +361,7 @@
       "standardFlowEnabled": false,
       "implicitFlowEnabled": false,
       "directAccessGrantsEnabled": false,
+      "fullScopeAllowed": false,
       "serviceAccountsEnabled": true,
       "defaultClientScopes": ["basic", "roles", "kc-admin-api"],
       "optionalClientScopes": []
@@ -376,6 +378,7 @@
       "standardFlowEnabled": false,
       "implicitFlowEnabled": false,
       "directAccessGrantsEnabled": false,
+      "fullScopeAllowed": false,
       "serviceAccountsEnabled": true,
       "defaultClientScopes": ["basic", "roles"],
       "optionalClientScopes": [],
@@ -406,6 +409,7 @@
       "standardFlowEnabled": false,
       "implicitFlowEnabled": false,
       "directAccessGrantsEnabled": false,
+      "fullScopeAllowed": false,
       "serviceAccountsEnabled": true,
       "defaultClientScopes": ["basic", "roles"],
       "optionalClientScopes": [],
@@ -436,6 +440,7 @@
       "standardFlowEnabled": false,
       "implicitFlowEnabled": false,
       "directAccessGrantsEnabled": false,
+      "fullScopeAllowed": false,
       "serviceAccountsEnabled": true,
       "defaultClientScopes": ["basic", "roles"],
       "optionalClientScopes": [],
@@ -466,6 +471,7 @@
       "standardFlowEnabled": false,
       "implicitFlowEnabled": false,
       "directAccessGrantsEnabled": false,
+      "fullScopeAllowed": false,
       "serviceAccountsEnabled": true,
       "defaultClientScopes": ["basic", "roles"],
       "optionalClientScopes": [],
@@ -485,6 +491,14 @@
       ]
     }
   ],
+  "scopeMappings": [
+    { "client": "web", "roles": ["platform-admin"] }
+  ],
+  "clientScopeMappings": {
+    "realm-management": [
+      { "client": "tenants", "roles": ["manage-organizations", "manage-users", "view-users", "query-users", "view-realm"] }
+    ]
+  },
   "identityProviders": [
     {
       "alias": "google",

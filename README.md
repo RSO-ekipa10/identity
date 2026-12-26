@@ -35,6 +35,7 @@ get service tokens of their own without admin rights, which the other services a
 | Client `market-maker`, client `markets` | Confidential service accounts like `payments`: client credentials only, no admin role, no `kc-admin-api`, scopes `basic` and `roles`, an audience mapper for `chance`. Their tokens call trading's internal API (the bot's book and offers; funding a market) |
 | Client `tenants-markets` | Confidential service account like `payments`, used by the tenants service only for its calls to the admission endpoint of markets: audience `chance`, no Admin REST API access. The client `tenants` holds the admin roles and carries no audience mapper, so no service accepts its token |
 | Token mappers | `web`, `payments`, `market-maker`, `markets` and `tenants-markets` hold exactly one protocol mapper, the audience mapper for `chance` (access token, no client audience); `tenants` holds none; the scope `chance-organization` holds exactly the two organization mappers. A hardcoded role or claim mapper could write `platform-admin` or an organization into a token, so the realm check refuses every other mapper, and any audience mapper on a client whose service account holds admin roles |
+| Roles in tokens | *Full scope allowed* is off on every client (Keycloak's default is on, and 26.8 warns that the switch will go). A token carries only the roles mapped for its client, as far as the user has them: `platform-admin` for `web` (`scopeMappings`), the five admin roles above for `tenants` (`clientScopeMappings`), none for the others. With full scope every token would carry the roles of Keycloak's account API and its audience `account`, and each service that is sent a user's token could change that person's profile there. The realm check refuses full scope and any other mapping |
 | First platform admin | The user `PLATFORM_ADMIN_USERNAME` with the address `PLATFORM_ADMIN_EMAIL`, imported as verified, the name `Platform Admin` and a temporary password. Its first login asks for a new password and nothing else: no address, no name, no mail, so it works before any mail relay does. The realm check refuses a missing or literal address, an unverified one, an empty name and any further required action |
 | Sign-up | Anyone may register (`registrationAllowed`); a client opens the form directly with `prompt=create`. The form belongs to the realm's own flow `chance registration` (`registrationFlow`) and asks for the profile and **no password**: with `verifyEmail` on, the flow's password step only gives the new account the required action `UPDATE_PASSWORD`, which runs after `VERIFY_EMAIL`. Whoever follows the mailed link chooses the password, in any browser, and the session that signed up ends without one. The realm check refuses Keycloak's built-in flow (the file cannot state its steps), a step beside the form, a missing or disabled password step and its option `always_set_password_on_register_form`: a password typed into the form by whoever signed up would still open the account after the owner of the address followed the link |
 | E-mail verification | `verifyEmail` is on: Keycloak mails a new address a link, and the token's `email_verified` is `true` only once the link was followed. The tenants service lets only a verified address create an organization. The mail server is the realm's `smtpServer`; its host, port, sender, encryption and login are `${SMTP_...}` placeholders, and the realm check refuses a literal one and any further key. The mail's text is the realm's own (`localizationTexts.en`): it says that the link also sets the password and tells a person who never signed up to leave it alone; the realm check wants the link and that sentence in the plain and in the HTML part |
@@ -167,7 +168,7 @@ for Google.
 | T3 | The owner follows the verification mail of an account somebody else created | The link verifies the account's address for whoever follows it. With the password on the sign-up form (`always_set_password_on_register_form`), whoever signed up then holds the password of a verified account | No password on the form: `UPDATE_PASSWORD` runs after `VERIFY_EMAIL`, so whoever follows the link chooses it. The mail says to leave the link alone for an account one did not create |
 | T4 | A person's own Google login becomes an account with another person's address | `first broker login` starts with a review page whose address field can be edited; a changed address gives a new account with that address, linked to the person's Google | No review step in the realm's flow, and with `UPDATE_EMAIL` on the later profile forms show the address read-only |
 | T5 | A signed-in user changes their address to another person's | Without the required action `UPDATE_EMAIL`, which Keycloak adds switched off, the account console and the profile forms change the address in place, without any mail. With it, the change mails the new address a link, and a click in any browser moves the asking account there as verified | Users do not change their own address. `UPDATE_EMAIL` stays on, so the forms show the address read-only; its mail carries no link and says that nothing was changed, and the link would expire after one second |
-| T6 | A provider linked from a signed-in session (account console, *Linked accounts*) | Needs a session of that account with its role `manage-account` or `manage-account-links` | Left as it is: a way to stay for whoever is in already, not a way in. Without `manage-account` no user would have an account console |
+| T6 | A provider linked from a signed-in session (account console, *Linked accounts*) | Needs a session of that account with its role `manage-account` or `manage-account-links` | Left as it is in the account console: a way to stay for whoever is in already, not a way in. Without `manage-account` no user would have an account console. The web app's tokens carry neither role, so nobody who gets hold of one can do it |
 | T7 | Google with the platform admin's address | The first-login flow finds the admin by its address | The admin's password, as for every account. *Forgot Password?* on that page mails the admin's address, so whoever reads that mailbox and holds a Google account with the address can link it |
 | T8 | A service that trusts `email_verified` | The claim is `true` once the address was verified, by the mailed link or by Google (`trustEmail`) | Unchanged: the other rows keep a verified address with its owner. The tenants service lets only a verified address create an organization |
 | T9 | Somebody signs up under the user name a person's first Google login would get, or with that person's address as the user name | `idp-create-user-if-unique` looks for an account by the address and then by the user name the new account would take from the provider; a match sends the login to *Account already exists* for an account that is not the person's | Google users are named `google.<Google's id of the account>`, and the user profile refuses `@` in a user name, so a sign-up can take neither the address nor a name somebody could guess. The one user the import brings in, the platform admin, gets its name from `PLATFORM_ADMIN_USERNAME`, which the entrypoint and the chart refuse with `@` |
@@ -223,22 +224,25 @@ npm run test:integration         # builds the image and checks the realm on a re
 The pipeline runs the integration tests on every pull request too.
 
 The unit tests change the realm file one setting at a time and expect the realm check to name the problem (a
-weakened client, a secret written into the file, a password on the sign-up form, `UPDATE_EMAIL` off, a longer
-lifetime, a verification mail without its warning, a link in the mail of an e-mail change, a realm attribute nobody
-listed, a second language, the password reset off or one that leaves the other sessions, a second identity provider,
-a first-login flow with a review page, a mailed link, no password or no one-time code, a provider mapper that hands
-out a role, a user profile that takes `@` in a user name, a description longer than Keycloak's column, a browser
-login that asks for the user name alone or for the organization of a user it does not know yet, ...), and they run
-`docker-entrypoint.sh` with the settings it must refuse: a missing one, mail settings that would fail at the first
-mail, a platform admin's address that is none, a platform admin's user name with `@`, a missing Google client. A
-further test keeps the pattern of the entrypoint and of the chart's schema for that name equal to the user profile's.
+weakened client, one with full scope, a secret written into the file, a password on the sign-up form, `UPDATE_EMAIL`
+off, a longer lifetime, a verification mail without its warning, a link in the mail of an e-mail change, a realm
+attribute nobody listed, a second language, the password reset off or one that leaves the other sessions, a second
+identity provider, addresses the provider has not verified, a first-login flow with a review page, a mailed link, no
+password or no one-time code, a provider mapper that hands out a role, a user profile that takes `@` in a user name, a
+description longer than Keycloak's column, a browser login that asks for the user name alone or for the organization
+of a user it does not know yet, ...), and they run `docker-entrypoint.sh` with the settings it must refuse: a missing
+one, mail settings that would fail at the first mail, a platform admin's address that is none, a platform admin's user
+name with `@`, a missing Google client. A further test keeps the pattern of the entrypoint and of the chart's schema
+for that name equal to the user profile's.
 
 The integration tests start `compose.yaml` and check what the services rely on: the issuer and its signing keys,
 health and metrics on the management port only, the filled-in placeholders, what the `tenants` service account may
 and may not do (organizations, members and their role groups, nothing else) and that its token lacks the audience
 `chance`, that the tokens of `payments`, `markets`, `market-maker` and `tenants-markets` carry the audience but no
-right, and that a member's access token holds the requested organization with the member's group there, while the
-role in another organization stays out of it. They also sign a person up through Keycloak's form: a user name with
+role, and that a member's access token holds the requested organization with the member's group there, while the
+role in another organization stays out of it. The web app's own client is signed in to with PKCE: its token carries
+`platform-admin` for a platform admin and no role for anybody else, and the account API refuses it, while the account
+console still works. They also sign a person up through Keycloak's form: a user name with
 `@` is refused, the account has neither a verified address nor a password, the verification mail (read back from
 Mailpit) carries the realm's text, and its link, opened in a second browser, has that browser choose the password
 while the one that signed up is left with an error page. A password reset is played with other browsers signed in:
@@ -404,6 +408,26 @@ $kcadm update identity-provider/instances/google -r chance "${cfg[@]}" -s config
 $kcadm get users -r chance "${cfg[@]}" -q emailVerified=false -q idpAlias=google --fields id,username,email
 ```
 
+**Roles in tokens.** Console, for the client `web`: *Clients → web → Client scopes → web-dedicated → Scope*, *Assign
+role* `platform-admin`, then *Full scope allowed* off. The same for `tenants` with its five `realm-management` roles,
+and the switch alone for `payments`, `markets`, `market-maker` and `tenants-markets`. The mappings come first: without
+them the platform admin would lose the admin pages, and the tenants service the Admin REST API, until they are made.
+Tokens from before live 5 minutes at most. The commands map for `tenants` the admin roles its account holds already:
+
+```bash
+id() { $kcadm get clients -r chance "${cfg[@]}" -q "clientId=$1" --fields id --format csv --noquotes; }
+web=$(id web) tenants=$(id tenants) admin=$(id realm-management)
+account=$($kcadm get "clients/$tenants/service-account-user" -r chance "${cfg[@]}" --fields id --format csv --noquotes)
+echo "[$($kcadm get roles/platform-admin -r chance "${cfg[@]}")]" \
+  | $kcadm create "clients/$web/scope-mappings/realm" -r chance "${cfg[@]}" -f -
+$kcadm get "users/$account/role-mappings/clients/$admin" -r chance "${cfg[@]}" \
+  | $kcadm create "clients/$tenants/scope-mappings/clients/$admin" -r chance "${cfg[@]}" -f -
+for client in web tenants payments markets market-maker tenants-markets; do
+  $kcadm update "clients/$(id "$client")" -r chance "${cfg[@]}" -s fullScopeAllowed=false
+done
+$kcadm get clients -r chance "${cfg[@]}" --fields clientId,fullScopeAllowed --format csv --noquotes
+```
+
 ## Known limitations
 
 - `manage-users` lets the `tenants` account give any user any realm role, `platform-admin` included (Keycloak's own
@@ -433,6 +457,10 @@ the smoke test (Keycloak ready, the realm imported) and has a failed version tak
 - Keycloak creates the user of a service account when it imports a client with `serviceAccountsEnabled`. Only a
   client whose account needs admin roles (`tenants`) has an entry in `users`; the realm check makes sure no other
   account is given a role that way.
+- Without full scope a token of `web`, `payments`, `markets`, `market-maker` or `tenants-markets` has the one audience
+  `chance`, as a string and no longer in a list next to `account`, and `realm_access` is there only for a platform
+  admin. Everything else in the tokens is as it was, as is every claim of the ID token and of the user info. The
+  built-in clients that Keycloak adds to the realm keep their own setting.
 - `oidc-audience-mapper` can add an audience in two ways (`included.custom.audience` and `included.client.audience`):
   the realm check requires the first and rejects the second.
 - `smtpServer` is a map of strings in Keycloak, so the port and the three switches are placeholders like the rest; a
