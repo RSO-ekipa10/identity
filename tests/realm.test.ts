@@ -1222,7 +1222,8 @@ describe("the image", () => {
     expect(deployment).toMatch(/- name: management\n\s+containerPort: 9000\n/);
 
     const policy = read("helm/templates/networkpolicy.yaml");
-    const rules = policy.split(/^ {4}- from:$/m).slice(1);
+    const [incoming = ""] = policy.split(/^ {2}egress:$/m);
+    const rules = incoming.split(/^ {4}- from:$/m).slice(1);
     expect(rules).toHaveLength(2);
     expect(rules[0]).toMatch(/- port: http\n/);
     expect(rules[0]).not.toMatch(/management/);

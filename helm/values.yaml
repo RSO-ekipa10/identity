@@ -99,6 +99,12 @@ networkPolicy:
   # where Prometheus runs (matched by the label kubernetes.io/metadata.name); admitted to the management port only
   metrics:
     namespace: monitoring
+  # Where Keycloak may go: Pods of its own namespace by name and port, and these ports of public addresses: 443 for Google
+  # (its token endpoint and its keys), 587 for the mail relay. Another SMTP_PORT needs its number here.
+  egress:
+    apps:
+      - { name: postgres, ports: [5432] }
+    internetPorts: [443, 587]
 
 smokeTest:
   image: docker.io/library/busybox:1.38.0@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4

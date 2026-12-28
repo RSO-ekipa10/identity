@@ -284,7 +284,10 @@ Keycloak serves Prometheus metrics itself, with its own (Micrometer) names such 
 - **Not exposed.** The Service lists the HTTP port only, and the gateway routes nothing to port 9000, so neither
   `/metrics` nor `/health` is reachable from outside the cluster.
 - **NetworkPolicy** (on in the prod values). The management port admits only the namespace
-  `networkPolicy.metrics.namespace` (default `monitoring`); the HTTP port's rule stays as it was.
+  `networkPolicy.metrics.namespace` (default `monitoring`); the HTTP port's rule stays as it was. Keycloak itself may open
+  connections only to what `networkPolicy.egress` lists: its database, public addresses on 443 (Google) and 587 (the mail
+  relay, so another `SMTP_PORT` needs its number there), and DNS. Private addresses and the machine's metadata address
+  stay closed. It sends no traces, so no way to their store is open either.
 
 ## A realm that exists already
 

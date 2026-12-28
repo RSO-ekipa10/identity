@@ -28,6 +28,7 @@ resources:
   limits:
     memory: 1Gi
 
-# Only the gateway, its token check and the services of this namespace reach it, and only Prometheus the management port.
+# Only the gateway, its token check and the services of this namespace reach it, and only Prometheus the management port;
+# it reaches its database, Google and the mail relay.
 networkPolicy:
   enabled: true

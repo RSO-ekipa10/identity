@@ -2,6 +2,9 @@
 # HTTP port: the gateway (browser logins), its token check (oauth2-proxy reads the signing keys) and every Pod of this
 # namespace (signing keys, service tokens, the tenants service's admin calls). Management port: only the namespace of
 # Prometheus, for /metrics; the kubelet probes it from the node, and no Pod of this namespace needs it.
+# Out: the database, public addresses for Google and the mail relay, and DNS. A Pod somebody has taken over reaches neither
+# the other services nor the metadata address of the machine, which hands out the machine's own token. The smoke test asks
+# the Service from outside, so the policy leaves its Pod out.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -12,7 +15,9 @@ spec:
   podSelector:
     matchLabels:
       {{- include "identity.selectorLabels" . | nindent 6 }}
-  policyTypes: ["Ingress"]
+    matchExpressions:
+      - { key: app.kubernetes.io/component, operator: NotIn, values: [smoke-test] }
+  policyTypes: ["Ingress", "Egress"]
   ingress:
     - from:
         - namespaceSelector:
@@ -37,5 +42,37 @@ spec:
               kubernetes.io/metadata.name: {{ .Values.networkPolicy.metrics.namespace | quote }}
       ports:
         - port: management
+          protocol: TCP
+  egress:
+    {{- range .Values.networkPolicy.egress.apps }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ .name }}
+      ports:
+        {{- range .ports }}
+        - port: {{ . }}
+          protocol: TCP
+        {{- end }}
+    {{- end }}
+    # A policy knows no names, so it is every public address on these ports, and no private one.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: ["10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16"]
+      ports:
+        {{- range .Values.networkPolicy.egress.internetPorts }}
+        - port: {{ . }}
+          protocol: TCP
+        {{- end }}
+    # DNS
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
           protocol: TCP
 {{- end }}
