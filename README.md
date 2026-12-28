@@ -70,6 +70,7 @@ the chart's ConfigMap and the secret ones from the Secret `identity-env` (organi
 |---|---|---|
 | `KC_DB_URL` | no | JDBC URL of Keycloak's own database, e.g. `jdbc:postgresql://postgres:5432/keycloak` |
 | `KC_DB_USERNAME`, `KC_DB_PASSWORD` | **yes** | Its login |
+| `KC_DB_POOL_MAX_SIZE`, `KC_HTTP_POOL_MAX_THREADS` | no | Optional; the chart sets `15` and `10`. Connections to the database, below the 20 of the role `keycloak` in the chart of `database` (Keycloak's own maximum is 100, and the ones over the limit are refused), and requests at a time, fewer than the connections, because each holds one while it hashes a password. A wave of sign-ins then waits instead of failing |
 | `KC_HOSTNAME` | no | Public address as the browser sees it; also the issuer of every token |
 | `KC_BOOTSTRAP_ADMIN_USERNAME`, `KC_BOOTSTRAP_ADMIN_PASSWORD` | **yes** | Temporary admin of the master realm, used only when the master realm is created |
 | `CHANCE_WEB_URL` | no | Where the web app runs (redirect URIs and web origin of the client `web`) |
