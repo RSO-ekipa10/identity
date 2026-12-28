@@ -19,7 +19,7 @@ service:
 # More Pod annotations. The prometheus.io/* ones belong to the chart and are refused here.
 podAnnotations: {}
 
-# Secret settings come from this Secret (the pipeline creates it from the organization secret IDENTITY_ENV):
+# Secret settings come from this Secret (the workflow "cluster" of deployments makes it from IDENTITY_ENV):
 # KC_DB_USERNAME, KC_DB_PASSWORD, KC_BOOTSTRAP_ADMIN_USERNAME, KC_BOOTSTRAP_ADMIN_PASSWORD, PLATFORM_ADMIN_PASSWORD,
 # PLATFORM_ADMIN_EMAIL (a person's real address, kept out of the tracked files), the client secrets
 # TENANTS_CLIENT_SECRET, PAYMENTS_CLIENT_SECRET, MARKET_MAKER_CLIENT_SECRET, MARKETS_CLIENT_SECRET and
