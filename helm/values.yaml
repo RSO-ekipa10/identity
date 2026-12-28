@@ -33,6 +33,11 @@ existingSecret: identity-env
 env:
   # Keycloak's own database on the shared PostgreSQL server.
   KC_DB_URL: jdbc:postgresql://postgres:5432/keycloak
+  # Keycloak would open up to 100 connections, and its role in the chart of `database` may have 20: a wave of sign-ins got
+  # "too many connections" instead of waiting. A request holds its connection while the password is hashed, so there are
+  # fewer requests at a time than connections; with more, they wait for one until they fail. Further requests queue.
+  KC_DB_POOL_MAX_SIZE: "15"
+  KC_HTTP_POOL_MAX_THREADS: "10"
   # Public address of Keycloak as the browser sees it; also the issuer of every token.
   KC_HOSTNAME: http://localhost:8081
   CHANCE_WEB_URL: http://localhost:5173
@@ -94,6 +99,12 @@ networkPolicy:
   # where Prometheus runs (matched by the label kubernetes.io/metadata.name); admitted to the management port only
   metrics:
     namespace: monitoring
+  # Where Keycloak may go: Pods of its own namespace by name and port, and these ports of public addresses: 443 for Google
+  # (its token endpoint and its keys), 587 for the mail relay. Another SMTP_PORT needs its number here.
+  egress:
+    apps:
+      - { name: postgres, ports: [5432] }
+    internetPorts: [443, 587]
 
 smokeTest:
   image: docker.io/library/busybox:1.38.0@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4

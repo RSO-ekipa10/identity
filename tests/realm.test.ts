@@ -23,6 +23,7 @@ import {
   REQUIRED_ACTIONS,
   RESET_CREDENTIALS_FLOW,
   SMTP_SETTINGS,
+  SMTP_TIME_LIMITS,
   TENANTS_ADMIN_ROLES,
   TOKEN_CLIENTS,
   UPDATE_EMAIL_LIFESPAN,
@@ -107,6 +108,9 @@ describe("the checks catch a weakened realm", () => {
     ["no brute-force protection", (r) => (r["bruteForceProtected"] = false), /brute-force/],
     ["short passwords", (r) => (r["passwordPolicy"] = "length(8)"), /12 characters/],
     ["long-lived tokens", (r) => (r["accessTokenLifespan"] = 3600), /15 minutes/],
+    ["refresh tokens that work for ever", (r) => (r["revokeRefreshToken"] = false), /refresh tokens must be revoked once used/],
+    ["no repeat of a renewal whose answer was lost", (r) => (r["refreshTokenMaxReuse"] = 0), /refreshTokenMaxReuse must be 1 .*has: 0/],
+    ["refresh tokens used many times", (r) => (r["refreshTokenMaxReuse"] = 5), /refreshTokenMaxReuse must be 1 .*has: 5/],
     ["a missing role", (r) => (r["roles"]["realm"] = r["roles"]["realm"].filter((x: Json) => x["name"] !== "platform-admin")), /"platform-admin" is missing/],
     ["a retired role as a default role", (r) => (r["defaultRole"] = { name: "default-roles-chance", composites: { realm: ["offline_access", "trader"] } }), /realm role "trader" is a default role/],
     ["a retired role in the old default roles", (r) => (r["defaultRoles"] = ["tenant-admin"]), /realm role "tenant-admin" is a default role/],
@@ -352,7 +356,7 @@ describe("e-mail verification", () => {
       expect(smtp(r)[key], key).toBe(`\${${setting}}`);
       expect(REALM_PLACEHOLDERS, setting).toContain(setting);
     }
-    expect(Object.keys(smtp(r)).sort()).toEqual([...Object.keys(SMTP_SETTINGS), "fromDisplayName"].sort());
+    expect(Object.keys(smtp(r)).sort()).toEqual([...Object.keys(SMTP_SETTINGS), "fromDisplayName", ...Object.keys(SMTP_TIME_LIMITS)].sort());
     expect(smtp(r)["fromDisplayName"]).toBe("Chance");
   });
 
@@ -374,7 +378,10 @@ describe("e-mail verification", () => {
     ["the login fixed off", (r) => (smtp(r)["auth"] = "false"), /^smtpServer\.auth must be the placeholder \$\{SMTP_AUTH\}$/],
     ["a token login with its secret", (r) => Object.assign(smtp(r), { authType: "token", authTokenClientSecret: "s3cret" }), /^smtpServer\.authTokenClientSecret is not allowed/],
     ["mails written to the server log", (r) => (smtp(r)["debug"] = "true"), /^smtpServer\.debug is not allowed/],
-    ["another key, even with a placeholder", (r) => (smtp(r)["replyTo"] = "${SMTP_FROM}"), /^smtpServer\.replyTo is not allowed \(only host, .*fromDisplayName\)$/],
+    ["another key, even with a placeholder", (r) => (smtp(r)["replyTo"] = "${SMTP_FROM}"), /^smtpServer\.replyTo is not allowed \(only host, .*fromDisplayName.*\)$/],
+    ["a relay that may take its time to answer", (r) => delete smtp(r)["timeout"], /^smtpServer\.timeout must be "3000"/],
+    ["a longer wait for its connection", (r) => (smtp(r)["connectionTimeout"] = "10000"), /^smtpServer\.connectionTimeout must be "3000"/],
+    ["a time limit that is a number", (r) => (smtp(r)["writeTimeout"] = 3000), /^smtpServer\.writeTimeout must be "3000"/],
   ];
 
   it.each(weakened)("the check refuses %s", (_name, change, expected) => expectProblem(change, expected));
@@ -1219,7 +1226,8 @@ describe("the image", () => {
     expect(deployment).toMatch(/- name: management\n\s+containerPort: 9000\n/);
 
     const policy = read("helm/templates/networkpolicy.yaml");
-    const rules = policy.split(/^ {4}- from:$/m).slice(1);
+    const [incoming = ""] = policy.split(/^ {2}egress:$/m);
+    const rules = incoming.split(/^ {4}- from:$/m).slice(1);
     expect(rules).toHaveLength(2);
     expect(rules[0]).toMatch(/- port: http\n/);
     expect(rules[0]).not.toMatch(/management/);

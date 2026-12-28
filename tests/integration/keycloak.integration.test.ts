@@ -328,6 +328,9 @@ describe("e-mail verification", () => {
       starttls: "false",
       auth: "false",
       user: "mailpit-local",
+      connectionTimeout: "3000",
+      timeout: "3000",
+      writeTimeout: "3000",
     });
     expect(realm["smtpServer"]["password"]).not.toContain("mailpit");
   });
@@ -1150,6 +1153,28 @@ describe("the web app's access token", () => {
     const username = `console-${randomUUID().slice(0, 8)}`;
     await createUser(await masterToken(), username);
     expect(await readAccount(await tokenThrough(browser(), "account-console", `${ACCOUNT_API}/`, "openid", username))).toBe(200);
+  });
+});
+
+describe("a refresh token", () => {
+  it("works once more for whoever lost the answer, and then ends what the client got from the session", async () => {
+    const username = `renew-${randomUUID().slice(0, 8)}`;
+    await createUser(await masterToken(), username);
+    const clientId = `it-${username}`;
+    await clientLikeWeb(clientId);
+    const renew = (tokens: Json): Promise<Json> => tokensFor("chance", { grant_type: "refresh_token", client_id: clientId, refresh_token: tokens["refresh_token"] as string });
+
+    const open = browser();
+    const first = await redeem(clientId, (await signIn(open, authorizeUrl(clientId, { scope: SIGN_IN_SCOPE }), username, "Integration-test-1")).location);
+    await renew(first);
+    // The answer above never arrived: the same token again, and the session goes on with what this one brings.
+    const repeated = await renew(first);
+    const next = await renew(repeated);
+
+    await expect(renew(first)).rejects.toThrow("invalid_grant");
+    await expect(renew(next)).rejects.toThrow("invalid_grant");
+    // Keycloak's own session lives on, so the app gets new tokens without a password.
+    expect((await open(authorizeUrl(clientId, { scope: SIGN_IN_SCOPE, prompt: "none" }))).location).toMatch(/[?&]code=/);
   });
 });
 

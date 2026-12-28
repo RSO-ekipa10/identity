@@ -38,14 +38,14 @@ get service tokens of their own without admin rights, which the other services a
 | Roles in tokens | *Full scope allowed* is off on every client (Keycloak's default is on, and 26.8 warns that the switch will go). A token carries only the roles mapped for its client, as far as the user has them: `platform-admin` for `web` (`scopeMappings`), the five admin roles above for `tenants` (`clientScopeMappings`), none for the others. With full scope every token would carry the roles of Keycloak's account API and its audience `account`, and each service that is sent a user's token could change that person's profile there. The realm check refuses full scope and any other mapping |
 | First platform admin | The user `PLATFORM_ADMIN_USERNAME` with the address `PLATFORM_ADMIN_EMAIL`, imported as verified, the name `Platform Admin` and a temporary password. Its first login asks for a new password and nothing else: no address, no name, no mail, so it works before any mail relay does. The realm check refuses a missing or literal address, an unverified one, an empty name and any further required action |
 | Sign-up | Anyone may register (`registrationAllowed`); a client opens the form directly with `prompt=create`. The form belongs to the realm's own flow `chance registration` (`registrationFlow`) and asks for the profile and **no password**: with `verifyEmail` on, the flow's password step only gives the new account the required action `UPDATE_PASSWORD`, which runs after `VERIFY_EMAIL`. Whoever follows the mailed link chooses the password, in any browser, and the session that signed up ends without one. The realm check refuses Keycloak's built-in flow (the file cannot state its steps), a step beside the form, a missing or disabled password step and its option `always_set_password_on_register_form`: a password typed into the form by whoever signed up would still open the account after the owner of the address followed the link |
-| E-mail verification | `verifyEmail` is on: Keycloak mails a new address a link, and the token's `email_verified` is `true` only once the link was followed. The tenants service lets only a verified address create an organization. The mail server is the realm's `smtpServer`; its host, port, sender, encryption and login are `${SMTP_...}` placeholders, and the realm check refuses a literal one and any further key. The mail's text is the realm's own (`localizationTexts.en`): it says that the link also sets the password and tells a person who never signed up to leave it alone; the realm check wants the link and that sentence in the plain and in the HTML part |
+| E-mail verification | `verifyEmail` is on: Keycloak mails a new address a link, and the token's `email_verified` is `true` only once the link was followed. The tenants service lets only a verified address create an organization. The mail server is the realm's `smtpServer`; its host, port, sender, encryption and login are `${SMTP_...}` placeholders, and the realm check refuses a literal one and any further key. Keycloak sends a mail inside the request, so it waits 3 s for the relay, not its usual 10 s: ten sign-ups at a relay that hangs would otherwise take all its threads for that long, and nobody could sign in. The mail's text is the realm's own (`localizationTexts.en`): it says that the link also sets the password and tells a person who never signed up to leave it alone; the realm check wants the link and that sentence in the plain and in the HTML part |
 | Required actions | Listed in full, because a file that lists any replaces Keycloak's defaults. `VERIFY_EMAIL` (priority 50) runs before `UPDATE_PASSWORD` (57), as in Keycloak 26.8.2's defaults, and the realm check holds that order. `UPDATE_EMAIL` is **on**, where Keycloak adds it switched off: the profile forms and the account console then show a user's address read-only, and a change would go through a link mailed to the new address. The image names the feature behind it (`KC_FEATURES=update-email`). `TERMS_AND_CONDITIONS` and `delete_account` stay off |
 | A user's own address | Users do not change it; an admin does on request. The link of Keycloak's e-mail change works for whoever follows it, in any browser, and moves the asking account to that address as verified. So the link expires after one second (realm attribute `actionTokenGeneratedByUserLifespan.update-email` = `1`) and the mail to the new address does not carry it: the realm's text says that nothing was changed. The realm check allows only this attribute and `CreateDefaultClientScopes` (a lifetime per kind of link would override the 5 minutes above) and wants `internationalizationEnabled` off, because the realm's mail texts exist in English only |
 | Lifetimes | A login page works for 15 minutes (`accessCodeLifespanLogin` 900, Keycloak's default is 30), the page of a required action for 5 (`accessCodeLifespanUserAction` 300) and a link mailed at a user's request for 5 (`actionTokenGeneratedByUserLifespan` 300). The realm check refuses longer ones |
 | Password reset | `resetPasswordAllowed` is on: *Forgot Password?* on the login page starts the realm's own flow `chance reset credentials` (`resetCredentialsFlow`), which mails the account's address a link through the same `smtpServer`; the password chosen there replaces the old one. The steps are those of Keycloak's `reset credentials` and one more: once the link was followed, `user-session-limits` with room for one session (`userRealmLimit` 1, *Terminate oldest session*) ends every session the account has. The realm check requires the reset while sign-up is open, these steps in this order and that limit, and refuses any other step or flow |
 | Google login | The identity provider `google` (Keycloak's own Google provider) puts a *Google* link on the login page next to the password form. Its client is `${GOOGLE_CLIENT_ID}` with `${GOOGLE_CLIENT_SECRET}`, its scopes are `openid email profile`, and `trustEmail` is on, so an address Google has verified counts as verified here. A login with an address Google has not verified is refused (`filteredByClaim`, `claimFilterName` `email_verified`, `claimFilterValue` `true`). The profile is taken from Google at the first login only (`syncMode` `IMPORT`), and Google's tokens are not kept. A Google user's first login runs the realm's own flow `chance first broker login`, which is also the realm's `firstBrokerLoginFlow` for a provider added later: it links Google to an account that exists only after that account's password and, if it has one, its one-time code ("Google login" below). The realm check allows no second provider, no further config key, no flow of the file under the name of Keycloak's `first broker login`, no `idp-auto-link` step in any flow and no provider mapper but the one of the next row |
 | User names | A Google user is named `google.<Google's id of the account>` by the provider's only mapper (`oidc-username-idp-mapper`, template `google.${CLAIM.sub}`, target `LOCAL`), never by what Google calls the person. The user profile is Keycloak's default with one more rule, a pattern that refuses `@` in a user name; the address signs a user in as well (`loginWithEmailAllowed`). So nobody's user name is the name or the address a later Google login of somebody else would look for. The realm check wants the mapper, the pattern, Keycloak's own validations of the user name, and the address and the names required and editable on the sign-up form |
-| Security | TLS required for external requests, brute-force protection, passwords of at least 12 characters, access tokens valid for 5 minutes, refresh tokens used once |
+| Security | TLS required for external requests, brute-force protection, passwords of at least 12 characters, access tokens valid for 5 minutes, refresh tokens used once and repeated once at most (`revokeRefreshToken`, `refreshTokenMaxReuse` 1). The repeat is for a renewal whose answer was lost: without it the second try would end what every tab of the browser got from the session. Any further use still does, and the realm check refuses another number |
 | Browser login | The realm's own flow `chance browser` (`browserFlow`): the session cookie, a provider, or the user name and the password on one page, then the one-time code of a user who has one. The organization picker runs only in a session that is signed in; its condition is the role `default-roles-chance`, which Keycloak gives every user it creates and the realm file gives the platform admin it imports. The realm check wants this order, one page for the user name and the password, the condition on the organization step, the one-time code after the password and no step it has no rule for |
 | Login theme | `chance` (`loginTheme`), in [`themes/chance/`](themes/chance/): every page is Keycloak's `keycloak.v2` but the organization picker, and the box *Sign out from other devices* is ticked where a new password or second factor is set (Keycloak leaves it unticked). The picker lists an organization by the attribute `displayName` that the tenants service writes (the organization's name and alias stay the tenant id, which lookups and tokens use) and by its tenant id where the attribute is missing, and it marks one whose attribute `status` is `suspended` with *(suspended)* in red. A suspended organization stays selectable (ADR-066): its members still read and withdraw, and the services refuse its changes |
 
@@ -70,6 +70,7 @@ the chart's ConfigMap and the secret ones from the Secret `identity-env` (organi
 |---|---|---|
 | `KC_DB_URL` | no | JDBC URL of Keycloak's own database, e.g. `jdbc:postgresql://postgres:5432/keycloak` |
 | `KC_DB_USERNAME`, `KC_DB_PASSWORD` | **yes** | Its login |
+| `KC_DB_POOL_MAX_SIZE`, `KC_HTTP_POOL_MAX_THREADS` | no | Optional; the chart sets `15` and `10`. Connections to the database, below the 20 of the role `keycloak` in the chart of `database` (Keycloak's own maximum is 100, and the ones over the limit are refused), and requests at a time, fewer than the connections, because each holds one while it hashes a password. A wave of sign-ins then waits instead of failing |
 | `KC_HOSTNAME` | no | Public address as the browser sees it; also the issuer of every token |
 | `KC_BOOTSTRAP_ADMIN_USERNAME`, `KC_BOOTSTRAP_ADMIN_PASSWORD` | **yes** | Temporary admin of the master realm, used only when the master realm is created |
 | `CHANCE_WEB_URL` | no | Where the web app runs (redirect URIs and web origin of the client `web`) |
@@ -283,7 +284,10 @@ Keycloak serves Prometheus metrics itself, with its own (Micrometer) names such 
 - **Not exposed.** The Service lists the HTTP port only, and the gateway routes nothing to port 9000, so neither
   `/metrics` nor `/health` is reachable from outside the cluster.
 - **NetworkPolicy** (on in the prod values). The management port admits only the namespace
-  `networkPolicy.metrics.namespace` (default `monitoring`); the HTTP port's rule stays as it was.
+  `networkPolicy.metrics.namespace` (default `monitoring`); the HTTP port's rule stays as it was. Keycloak itself may open
+  connections only to what `networkPolicy.egress` lists: its database, public addresses on 443 (Google) and 587 (the mail
+  relay, so another `SMTP_PORT` needs its number there), and DNS. Private addresses and the machine's metadata address
+  stay closed. It sends no traces, so no way to their store is open either.
 
 ## A realm that exists already
 
@@ -307,8 +311,18 @@ unverified; Keycloak asks each for the mail link at its next login.
 $kcadm update realms/chance "${cfg[@]}" -s verifyEmail=true \
   -s "smtpServer.host=$SMTP_HOST" -s "smtpServer.port=$SMTP_PORT" -s "smtpServer.from=$SMTP_FROM" \
   -s smtpServer.fromDisplayName=Chance -s "smtpServer.ssl=$SMTP_SSL" -s "smtpServer.starttls=$SMTP_STARTTLS" \
-  -s "smtpServer.auth=$SMTP_AUTH" -s "smtpServer.user=$SMTP_USER" -s "smtpServer.password=$SMTP_PASSWORD"
+  -s "smtpServer.auth=$SMTP_AUTH" -s "smtpServer.user=$SMTP_USER" -s "smtpServer.password=$SMTP_PASSWORD" \
+  -s smtpServer.connectionTimeout=3000 -s smtpServer.timeout=3000 -s smtpServer.writeTimeout=3000
 $kcadm get realms/chance "${cfg[@]}" --fields 'verifyEmail,smtpServer(*)'   # plain smtpServer prints an empty object
+```
+
+**A short wait for the mail relay**, where verification was on before. The login of the relay stays as it is; only one that
+is not used (`auth` off, as locally) is dropped by Keycloak at any such change.
+
+```bash
+$kcadm update realms/chance "${cfg[@]}" \
+  -s smtpServer.connectionTimeout=3000 -s smtpServer.timeout=3000 -s smtpServer.writeTimeout=3000
+$kcadm get realms/chance "${cfg[@]}" --fields 'smtpServer(*)'
 ```
 
 **The platform admin's address.** Console: *Users*, the platform admin: its address, *Email verified* on, a first and
@@ -357,6 +371,14 @@ Themes → Login theme* `chance`.
 
 ```bash
 $kcadm update realms/chance "${cfg[@]}" -s loginTheme=chance
+```
+
+**One repeat of a refresh token.** Console: *Realm settings → Tokens → Refresh tokens*, *Revoke Refresh Token* on and
+*Refresh Token Max Reuse* 1.
+
+```bash
+$kcadm update realms/chance "${cfg[@]}" -s revokeRefreshToken=true -s refreshTokenMaxReuse=1
+$kcadm get realms/chance "${cfg[@]}" --fields revokeRefreshToken,refreshTokenMaxReuse
 ```
 
 **A reset that ends the other sessions.** Console: *Authentication → Flows → reset credentials → Duplicate* as

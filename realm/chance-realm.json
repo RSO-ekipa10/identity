@@ -24,7 +24,10 @@
     "starttls": "${SMTP_STARTTLS}",
     "auth": "${SMTP_AUTH}",
     "user": "${SMTP_USER}",
-    "password": "${SMTP_PASSWORD}"
+    "password": "${SMTP_PASSWORD}",
+    "connectionTimeout": "3000",
+    "timeout": "3000",
+    "writeTimeout": "3000"
   },
   "rememberMe": false,
   "bruteForceProtected": true,
@@ -40,7 +43,7 @@
   "ssoSessionIdleTimeout": 1800,
   "ssoSessionMaxLifespan": 36000,
   "revokeRefreshToken": true,
-  "refreshTokenMaxReuse": 0,
+  "refreshTokenMaxReuse": 1,
   "attributes": {
     "CreateDefaultClientScopes": "true",
     "actionTokenGeneratedByUserLifespan.update-email": "1"
