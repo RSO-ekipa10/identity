@@ -33,6 +33,9 @@ services:
       KC_DB_URL: jdbc:postgresql://postgres:5432/keycloak
       KC_DB_USERNAME: keycloak
       KC_DB_PASSWORD: keycloak-local # hooks:allow local development only
+      # As in the chart, so that the tests run with as few threads as the cluster.
+      KC_DB_POOL_MAX_SIZE: "15"
+      KC_HTTP_POOL_MAX_THREADS: "10"
       KC_HOSTNAME: http://localhost:8081
       KC_BOOTSTRAP_ADMIN_USERNAME: admin
       KC_BOOTSTRAP_ADMIN_PASSWORD: admin-local-only # hooks:allow local development only

@@ -169,6 +169,7 @@
       "properties": {
         "path": { "type": "string", "pattern": "^/" },
         "periodSeconds": { "type": "integer", "minimum": 1 },
+        "timeoutSeconds": { "type": "integer", "minimum": 1 },
         "failureThreshold": { "type": "integer", "minimum": 1 }
       }
     }
