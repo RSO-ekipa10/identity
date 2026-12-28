@@ -13,6 +13,13 @@ export const REALM_ROLES = ["platform-admin"] as const;
  */
 export const RETIRED_ROLES: readonly string[] = ["tenant-admin", "trader"];
 
+/**
+ * Keycloak's right to an offline token, which lives for 30 days and renews itself. A password reset ends the sessions of
+ * an account and not these, so whoever knew the old password could keep one. Unless the file has both the role and the
+ * client scope of this name, an import sets them up and puts the role into the default role (tried with Keycloak 26.8.4).
+ */
+const OFFLINE_ROLE = "offline_access";
+
 /** Audience of every token for our API; the services refuse other tokens. */
 export const API_AUDIENCE = "chance";
 
@@ -437,14 +444,15 @@ function checkProtocolMappers(name: string, owner: Record<string, unknown>, prob
 }
 
 /**
- * The realm's own client scopes: exactly one, the organization scope, with the membership mapper (claim
+ * The realm's own client scope: exactly one, the organization scope (Keycloak's offline_access is in the file for another
+ * reason, see OFFLINE_ROLE), with the membership mapper (claim
  * "organization", access and ID token) and the group mapper next to it (access and ID token, group role mappings off).
  * Roles on an organization group are copied into "realm_access" for every organization of the user, which would leak a
  * role of one organization into another, so the group mapper never adds them.
  */
 function checkOrganizationScope(realm: Realm, problems: string[]): void {
   const scopes = list(realm["clientScopes"]).filter(isRecord);
-  for (const other of scopes.filter((scope) => scope["name"] !== ORGANIZATION_SCOPE)) {
+  for (const other of scopes.filter((scope) => scope["name"] !== ORGANIZATION_SCOPE && scope["name"] !== OFFLINE_ROLE)) {
     problems.push(`client scope ${String(other["name"])}: not allowed (the realm file defines only "${ORGANIZATION_SCOPE}"; the built-in ones come from CreateDefaultClientScopes)`);
   }
   const scope = scopes.find((candidate) => candidate["name"] === ORGANIZATION_SCOPE);
@@ -593,12 +601,20 @@ function checkPlatformAdmin(realm: Realm, problems: string[]): void {
   }
 }
 
-/** Nobody gets a retired role by default, and no realm role brings one along as a composite. */
+/** Roles that only a user of the file or an admin's hand may give: by default or inside another role they are everybody's. */
+const GIVEN_BY_HAND: readonly string[] = [...REALM_ROLES, OFFLINE_ROLE];
+
+/** Nobody gets a retired role, platform-admin or an offline token by default, by a group or inside another role. */
 function checkRetiredRoles(realm: Realm, problems: string[]): void {
   const defaultRole = isRecord(realm["defaultRole"]) ? realm["defaultRole"] : {};
   const defaultComposites = isRecord(defaultRole["composites"]) ? defaultRole["composites"] : {};
   // "defaultRoles" is the form older exports use; an import still honours it.
   const defaults = [...strings(defaultComposites["realm"]), ...strings(realm["defaultRoles"])];
+  for (const role of GIVEN_BY_HAND.filter((one) => defaults.includes(one))) {
+    problems.push(`realm role "${role}" is a default role (everybody who signs up would hold it)`);
+  }
+  // A group of the realm, a default one above all, hands its roles to its members. The tenants' groups are in organizations.
+  for (const key of ["groups", "defaultGroups"]) if (list(realm[key]).length > 0) problems.push(`${key}: the realm has no groups of its own`);
   for (const role of RETIRED_ROLES.filter((retired) => defaults.includes(retired))) {
     problems.push(`realm role "${role}" is a default role (retired: nobody gets it by default)`);
   }
@@ -607,6 +623,9 @@ function checkRetiredRoles(realm: Realm, problems: string[]): void {
     const composites = isRecord(role["composites"]) ? strings(role["composites"]["realm"]) : [];
     for (const retired of RETIRED_ROLES.filter((name) => composites.includes(name))) {
       problems.push(`realm role ${String(role["name"])}: a composite that contains the retired role "${retired}"`);
+    }
+    for (const hidden of GIVEN_BY_HAND.filter((name) => composites.includes(name))) {
+      problems.push(`realm role ${String(role["name"])}: a composite that contains "${hidden}"`);
     }
   }
 }
@@ -1174,6 +1193,10 @@ export function checkRealm(realm: Realm): string[] {
 
   const roles = isRecord(realm["roles"]) ? list(realm["roles"]["realm"]).filter(isRecord).map((role) => role["name"]) : [];
   for (const role of REALM_ROLES) if (!roles.includes(role)) problems.push(`realm role "${role}" is missing`);
+  const scopeNames = list(realm["clientScopes"]).filter(isRecord).map((scope) => scope["name"]);
+  for (const [kind, names] of [["realm role", roles], ["client scope", scopeNames]] as const) {
+    if (!names.includes(OFFLINE_ROLE)) problems.push(`${kind} "${OFFLINE_ROLE}" is missing (an import would give the role to everybody)`);
+  }
   checkRetiredRoles(realm, problems);
   checkOrganizationScope(realm, problems);
 

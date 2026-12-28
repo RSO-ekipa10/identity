@@ -1127,6 +1127,13 @@ describe("the web app's access token", () => {
   };
   const readAccount = async (token: string): Promise<number> => (await fetch(ACCOUNT_API, { headers: { authorization: `Bearer ${token}`, accept: "application/json" } })).status;
 
+  it("is never one that outlives the session: nobody may have an offline token, by whichever client", async () => {
+    const name = `offline-${randomUUID().slice(0, 8)}`;
+    await createUser(await masterToken(), name, { password: PASSWORD });
+    const asked = tokensFor("chance", { grant_type: "password", client_id: "admin-cli", username: name, password: PASSWORD, scope: "openid offline_access" });
+    await expect(asked).rejects.toThrow(/Offline tokens not allowed/);
+  });
+
   it("carries platform-admin for a platform admin and no other role, and is no token for the account API", async () => {
     const admin = await masterToken();
     const plain = `plain-${randomUUID().slice(0, 8)}`;

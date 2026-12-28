@@ -27,8 +27,8 @@ get service tokens of their own without admin rights, which the other services a
 |---|---|
 | Organizations | On: one organization per tenant, its alias is the tenant id; a user may be a member of several |
 | Organization groups | `tenant-admin` (runs the tenant, does not trade) and `trader` in every organization; the tenants service creates them and moves members between them. The groups hold **no role mappings**: Keycloak would copy them into `realm_access` for every organization of the user, so a role of one organization would show up in a token for another |
-| Realm roles | `platform-admin` (creates tenants). `tenant-admin` and `trader` are retired: no service reads them, and the realm check refuses them as default roles, inside a composite and on any user |
-| Client scope `chance-organization` | The only scope the realm file defines (the built-in ones come from `CreateDefaultClientScopes`): the organization membership mapper (claim `organization`, access and ID token, neither the id nor the attributes) and the organization group membership mapper (access and ID token, group role mappings off). It stands in for the built-in `organization` scope, which an import cannot give the group mapper |
+| Realm roles | `platform-admin` (creates tenants). `tenant-admin` and `trader` are retired: no service reads them, and the realm check refuses them as default roles, inside a composite and on any user. Nobody has `offline_access`: a password reset does not end offline tokens, so one made with the old password would keep the account's profile open for a month. The file has the role and the client scope of that name only because an import would otherwise give the role to everybody |
+| Client scope `chance-organization` | The only scope of our own (`offline_access` is in the file so that nobody gets it, the other built-in ones come from `CreateDefaultClientScopes`): the organization membership mapper (claim `organization`, access and ID token, neither the id nor the attributes) and the organization group membership mapper (access and ID token, group role mappings off). It stands in for the built-in `organization` scope, which an import cannot give the group mapper |
 | Client `web` | Public client of the web app: authorization code flow with PKCE (S256) only, redirects and origin only at `CHANCE_WEB_URL`; default scope `chance-organization`, never the built-in `organization`, asked for as `chance-organization:<alias>` so that exactly one organization is in the token; the audience `chance` in the access token; no offline tokens (they would outlive the logout) and no `kc-admin-api` scope |
 | Client `tenants` | Confidential service account of the tenants service, client credentials only; admin roles `manage-organizations`, `manage-users`, `view-users`, `query-users`, `view-realm`; scopes `basic`, `roles` and `kc-admin-api` (since Keycloak 26.8 the Admin REST API answers 401 to a token without it) |
 | Client `payments` | Confidential service account of the payments service, client credentials only, for its calls to trading. **No** admin role of any kind and no `kc-admin-api` scope, so the Admin REST API refuses its token; scopes `basic` and `roles` only; an audience mapper puts `chance` into its access token, which is why the other services accept it |
@@ -70,7 +70,7 @@ the chart's ConfigMap and the secret ones from the Secret `identity-env` (organi
 |---|---|---|
 | `KC_DB_URL` | no | JDBC URL of Keycloak's own database, e.g. `jdbc:postgresql://postgres:5432/keycloak` |
 | `KC_DB_USERNAME`, `KC_DB_PASSWORD` | **yes** | Its login |
-| `KC_DB_POOL_MAX_SIZE`, `KC_HTTP_POOL_MAX_THREADS` | no | Optional; the chart sets `15` and `10`. Connections to the database, below the 20 of the role `keycloak` in the chart of `database` (Keycloak's own maximum is 100, and the ones over the limit are refused), and requests at a time, fewer than the connections, because each holds one while it hashes a password. A wave of sign-ins then waits instead of failing |
+| `KC_DB_POOL_MAX_SIZE`, `KC_HTTP_POOL_MAX_THREADS` | no | Optional; the chart sets `15` and `10`. Connections to the database, below the 20 of the role `keycloak` in the chart of `database` (Keycloak's own maximum is 100, and the ones over the limit are refused), and requests at a time, fewer than the connections, because each holds one while it hashes a password. A wave of sign-ins then waits instead of failing, and the readiness probe, which needs a thread too, waits with it for up to 10 s |
 | `KC_HOSTNAME` | no | Public address as the browser sees it; also the issuer of every token |
 | `KC_BOOTSTRAP_ADMIN_USERNAME`, `KC_BOOTSTRAP_ADMIN_PASSWORD` | **yes** | Temporary admin of the master realm, used only when the master realm is created |
 | `CHANCE_WEB_URL` | no | Where the web app runs (redirect URIs and web origin of the client `web`) |
@@ -379,6 +379,14 @@ $kcadm update realms/chance "${cfg[@]}" -s loginTheme=chance
 ```bash
 $kcadm update realms/chance "${cfg[@]}" -s revokeRefreshToken=true -s refreshTokenMaxReuse=1
 $kcadm get realms/chance "${cfg[@]}" --fields revokeRefreshToken,refreshTokenMaxReuse
+```
+
+**No offline tokens.** Console: *Realm settings → User registration → Default roles*, *Unassign* `offline_access`. Offline
+sessions from before are under *Sessions*.
+
+```bash
+$kcadm remove-roles -r chance "${cfg[@]}" --rname default-roles-chance --rolename offline_access
+$kcadm get-roles -r chance "${cfg[@]}" --rname default-roles-chance --fields name --format csv --noquotes
 ```
 
 **A reset that ends the other sessions.** Console: *Authentication → Flows → reset credentials → Duplicate* as

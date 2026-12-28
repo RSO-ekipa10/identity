@@ -113,6 +113,13 @@ describe("the checks catch a weakened realm", () => {
     ["refresh tokens used many times", (r) => (r["refreshTokenMaxReuse"] = 5), /refreshTokenMaxReuse must be 1 .*has: 5/],
     ["a missing role", (r) => (r["roles"]["realm"] = r["roles"]["realm"].filter((x: Json) => x["name"] !== "platform-admin")), /"platform-admin" is missing/],
     ["a retired role as a default role", (r) => (r["defaultRole"] = { name: "default-roles-chance", composites: { realm: ["offline_access", "trader"] } }), /realm role "trader" is a default role/],
+    ["platform-admin for everybody", (r) => (r["defaultRole"] = { name: "default-roles-chance", composites: { realm: ["platform-admin"] } }), /realm role "platform-admin" is a default role/],
+    ["platform-admin for everybody, the old way", (r) => (r["defaultRoles"] = ["platform-admin"]), /realm role "platform-admin" is a default role/],
+    ["platform-admin inside another role", (r) => Object.assign(r["roles"]["realm"][2], { composite: true, composites: { realm: ["platform-admin"] } }), /realm role trader: a composite that contains "platform-admin"/],
+    ["a default group with a role", (r) => Object.assign(r, { groups: [{ name: "all", path: "/all", realmRoles: ["platform-admin"] }], defaultGroups: ["/all"] }), /defaultGroups: the realm has no groups of its own/],
+    ["offline tokens for everybody", (r) => (r["defaultRole"] = { name: "default-roles-chance", composites: { realm: ["offline_access"] } }), /realm role "offline_access" is a default role/],
+    ["offline tokens left to Keycloak's default by the scope", (r) => (r["clientScopes"] = r["clientScopes"].filter((scope: Json) => scope["name"] !== "offline_access")), /client scope "offline_access" is missing/],
+    ["offline tokens left to Keycloak's default", (r) => (r["roles"]["realm"] = r["roles"]["realm"].filter((role: Json) => role["name"] !== "offline_access")), /realm role "offline_access" is missing/],
     ["a retired role in the old default roles", (r) => (r["defaultRoles"] = ["tenant-admin"]), /realm role "tenant-admin" is a default role/],
     [
       "a composite role that contains a retired role",
