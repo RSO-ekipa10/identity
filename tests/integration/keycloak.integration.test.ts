@@ -328,6 +328,9 @@ describe("e-mail verification", () => {
       starttls: "false",
       auth: "false",
       user: "mailpit-local",
+      connectionTimeout: "3000",
+      timeout: "3000",
+      writeTimeout: "3000",
     });
     expect(realm["smtpServer"]["password"]).not.toContain("mailpit");
   });

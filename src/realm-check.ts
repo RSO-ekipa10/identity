@@ -88,8 +88,13 @@ export const SMTP_SETTINGS: Readonly<Record<string, string>> = {
   user: "SMTP_USER",
   password: "SMTP_PASSWORD",
 };
+/**
+ * How long Keycloak waits for the relay, in milliseconds. It sends a mail inside the request, and by default for 10 s:
+ * a few sign-ups at a relay that hangs would take all its threads, and nobody could sign in meanwhile.
+ */
+export const SMTP_TIME_LIMITS: Readonly<Record<string, string>> = { connectionTimeout: "3000", timeout: "3000", writeTimeout: "3000" };
 /** The same for every mail server, so written into the file. */
-const SMTP_FIXED_KEYS = ["fromDisplayName"];
+const SMTP_FIXED_KEYS = ["fromDisplayName", ...Object.keys(SMTP_TIME_LIMITS)];
 /** A literal here would be a relay's address or login in a tracked file. */
 const SMTP_PRIVATE_KEYS = ["host", "user", "password"];
 
@@ -669,6 +674,9 @@ function checkEmailVerification(realm: Realm, problems: string[]): void {
     if (smtp[key] === expected) continue;
     const literal = SMTP_PRIVATE_KEYS.includes(key) && smtp[key] !== undefined && !isPlaceholder(smtp[key]);
     problems.push(`smtpServer.${key} must be the placeholder ${expected}${literal ? " (a literal puts the relay's address or login into a tracked file)" : ""}`);
+  }
+  for (const [key, limit] of Object.entries(SMTP_TIME_LIMITS)) {
+    if (smtp[key] !== limit) problems.push(`smtpServer.${key} must be "${limit}" (a relay that hangs holds a thread of Keycloak for so long)`);
   }
   // Keycloak reads more keys than these: authTokenClientSecret would be a secret in the file, and debug writes every
   // mail, its link included, into the server log.

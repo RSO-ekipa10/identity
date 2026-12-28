@@ -23,6 +23,7 @@ import {
   REQUIRED_ACTIONS,
   RESET_CREDENTIALS_FLOW,
   SMTP_SETTINGS,
+  SMTP_TIME_LIMITS,
   TENANTS_ADMIN_ROLES,
   TOKEN_CLIENTS,
   UPDATE_EMAIL_LIFESPAN,
@@ -355,7 +356,7 @@ describe("e-mail verification", () => {
       expect(smtp(r)[key], key).toBe(`\${${setting}}`);
       expect(REALM_PLACEHOLDERS, setting).toContain(setting);
     }
-    expect(Object.keys(smtp(r)).sort()).toEqual([...Object.keys(SMTP_SETTINGS), "fromDisplayName"].sort());
+    expect(Object.keys(smtp(r)).sort()).toEqual([...Object.keys(SMTP_SETTINGS), "fromDisplayName", ...Object.keys(SMTP_TIME_LIMITS)].sort());
     expect(smtp(r)["fromDisplayName"]).toBe("Chance");
   });
 
@@ -377,7 +378,10 @@ describe("e-mail verification", () => {
     ["the login fixed off", (r) => (smtp(r)["auth"] = "false"), /^smtpServer\.auth must be the placeholder \$\{SMTP_AUTH\}$/],
     ["a token login with its secret", (r) => Object.assign(smtp(r), { authType: "token", authTokenClientSecret: "s3cret" }), /^smtpServer\.authTokenClientSecret is not allowed/],
     ["mails written to the server log", (r) => (smtp(r)["debug"] = "true"), /^smtpServer\.debug is not allowed/],
-    ["another key, even with a placeholder", (r) => (smtp(r)["replyTo"] = "${SMTP_FROM}"), /^smtpServer\.replyTo is not allowed \(only host, .*fromDisplayName\)$/],
+    ["another key, even with a placeholder", (r) => (smtp(r)["replyTo"] = "${SMTP_FROM}"), /^smtpServer\.replyTo is not allowed \(only host, .*fromDisplayName.*\)$/],
+    ["a relay that may take its time to answer", (r) => delete smtp(r)["timeout"], /^smtpServer\.timeout must be "3000"/],
+    ["a longer wait for its connection", (r) => (smtp(r)["connectionTimeout"] = "10000"), /^smtpServer\.connectionTimeout must be "3000"/],
+    ["a time limit that is a number", (r) => (smtp(r)["writeTimeout"] = 3000), /^smtpServer\.writeTimeout must be "3000"/],
   ];
 
   it.each(weakened)("the check refuses %s", (_name, change, expected) => expectProblem(change, expected));
