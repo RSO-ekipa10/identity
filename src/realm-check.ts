@@ -1158,6 +1158,11 @@ export function checkRealm(realm: Realm): string[] {
   }
   const lifespan = realm["accessTokenLifespan"];
   if (typeof lifespan !== "number" || lifespan > 900) problems.push("access tokens must live at most 15 minutes");
+  if (realm["revokeRefreshToken"] !== true) problems.push("refresh tokens must be revoked once used");
+  // Without the one repeat a lost answer ends the session in every tab of the browser; more would let a stolen token live on.
+  if (realm["refreshTokenMaxReuse"] !== 1) {
+    problems.push(`refreshTokenMaxReuse must be 1 (one repeat, for a renewal whose answer was lost; has: ${shown(realm["refreshTokenMaxReuse"])})`);
+  }
 
   const roles = isRecord(realm["roles"]) ? list(realm["roles"]["realm"]).filter(isRecord).map((role) => role["name"]) : [];
   for (const role of REALM_ROLES) if (!roles.includes(role)) problems.push(`realm role "${role}" is missing`);

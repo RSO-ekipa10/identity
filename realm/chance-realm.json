@@ -40,7 +40,7 @@
   "ssoSessionIdleTimeout": 1800,
   "ssoSessionMaxLifespan": 36000,
   "revokeRefreshToken": true,
-  "refreshTokenMaxReuse": 0,
+  "refreshTokenMaxReuse": 1,
   "attributes": {
     "CreateDefaultClientScopes": "true",
     "actionTokenGeneratedByUserLifespan.update-email": "1"
