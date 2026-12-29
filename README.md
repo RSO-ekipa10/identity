@@ -38,7 +38,7 @@ get service tokens of their own without admin rights, which the other services a
 | Roles in tokens | *Full scope allowed* is off on every client (Keycloak's default is on, and 26.8 warns that the switch will go). A token carries only the roles mapped for its client, as far as the user has them: `platform-admin` for `web` (`scopeMappings`), the five admin roles above for `tenants` (`clientScopeMappings`), none for the others. With full scope every token would carry the roles of Keycloak's account API and its audience `account`, and each service that is sent a user's token could change that person's profile there. The realm check refuses full scope and any other mapping |
 | First platform admin | The user `PLATFORM_ADMIN_USERNAME` with the address `PLATFORM_ADMIN_EMAIL`, imported as verified, the name `Platform Admin` and a temporary password. Its first login asks for a new password and nothing else: no address, no name, no mail, so it works before any mail relay does. The realm check refuses a missing or literal address, an unverified one, an empty name and any further required action |
 | Sign-up | Anyone may register (`registrationAllowed`); a client opens the form directly with `prompt=create`. The form belongs to the realm's own flow `chance registration` (`registrationFlow`) and asks for the profile and **no password**: with `verifyEmail` on, the flow's password step only gives the new account the required action `UPDATE_PASSWORD`, which runs after `VERIFY_EMAIL`. Whoever follows the mailed link chooses the password, in any browser, and the session that signed up ends without one. The realm check refuses Keycloak's built-in flow (the file cannot state its steps), a step beside the form, a missing or disabled password step and its option `always_set_password_on_register_form`: a password typed into the form by whoever signed up would still open the account after the owner of the address followed the link |
-| E-mail verification | `verifyEmail` is on: Keycloak mails a new address a link, and the token's `email_verified` is `true` only once the link was followed. The tenants service lets only a verified address create an organization. The mail server is the realm's `smtpServer`; its host, port, sender, encryption and login are `${SMTP_...}` placeholders, and the realm check refuses a literal one and any further key. Keycloak sends a mail inside the request, so it waits 3 s for the relay, not its usual 10 s: ten sign-ups at a relay that hangs would otherwise take all its threads for that long, and nobody could sign in. The mail's text is the realm's own (`localizationTexts.en`): it says that the link also sets the password and tells a person who never signed up to leave it alone; the realm check wants the link and that sentence in the plain and in the HTML part |
+| E-mail verification | `verifyEmail` is on: Keycloak mails a new address a link, and the token's `email_verified` is `true` only once the link was followed. The tenants service lets only a verified address create an organization. The mail server is the realm's `smtpServer`; its host, port, sender, encryption and login are `${SMTP_...}` placeholders, and the realm check refuses a literal one and any further key. Keycloak sends a mail inside the request, so it waits 3 s for each answer of the relay, not its usual 10 s: ten sign-ups at a relay that hangs would otherwise take all its threads for that long, and nobody could sign in. A relay that is slow with every answer still holds a sign-up for longer. The mail's text is the realm's own (`localizationTexts.en`): it says that the link also sets the password and tells a person who never signed up to leave it alone; the realm check wants the link and that sentence in the plain and in the HTML part |
 | Required actions | Listed in full, because a file that lists any replaces Keycloak's defaults. `VERIFY_EMAIL` (priority 50) runs before `UPDATE_PASSWORD` (57), as in Keycloak 26.8.2's defaults, and the realm check holds that order. `UPDATE_EMAIL` is **on**, where Keycloak adds it switched off: the profile forms and the account console then show a user's address read-only, and a change would go through a link mailed to the new address. The image names the feature behind it (`KC_FEATURES=update-email`). `TERMS_AND_CONDITIONS` and `delete_account` stay off |
 | A user's own address | Users do not change it; an admin does on request. The link of Keycloak's e-mail change works for whoever follows it, in any browser, and moves the asking account to that address as verified. So the link expires after one second (realm attribute `actionTokenGeneratedByUserLifespan.update-email` = `1`) and the mail to the new address does not carry it: the realm's text says that nothing was changed. The realm check allows only this attribute and `CreateDefaultClientScopes` (a lifetime per kind of link would override the 5 minutes above) and wants `internationalizationEnabled` off, because the realm's mail texts exist in English only |
 | Lifetimes | A login page works for 15 minutes (`accessCodeLifespanLogin` 900, Keycloak's default is 30), the page of a required action for 5 (`accessCodeLifespanUserAction` 300) and a link mailed at a user's request for 5 (`actionTokenGeneratedByUserLifespan` 300). The realm check refuses longer ones |
@@ -173,7 +173,7 @@ for Google.
 | T7 | Google with the platform admin's address | The first-login flow finds the admin by its address | The admin's password, as for every account. *Forgot Password?* on that page mails the admin's address, so whoever reads that mailbox and holds a Google account with the address can link it |
 | T8 | A service that trusts `email_verified` | The claim is `true` once the address was verified, by the mailed link or by Google (`trustEmail`) | Unchanged: the other rows keep a verified address with its owner. The tenants service lets only a verified address create an organization |
 | T9 | Somebody signs up under the user name a person's first Google login would get, or with that person's address as the user name | `idp-create-user-if-unique` looks for an account by the address and then by the user name the new account would take from the provider; a match sends the login to *Account already exists* for an account that is not the person's | Google users are named `google.<Google's id of the account>`, and the user profile refuses `@` in a user name, so a sign-up can take neither the address nor a name somebody could guess. The one user the import brings in, the platform admin, gets its name from `PLATFORM_ADMIN_USERNAME`, which the entrypoint and the chart refuse with `@` |
-| T10 | Somebody who knew the password is signed in when the owner resets it | The sessions from before stay, for up to 10 hours while they are used, unless the owner ticks *Sign out from other devices* on the page of the new password, which does not say so | The reset flow ends every session of the account once the mailed link was followed, whatever that page sends. The box is ticked as well, for somebody who signs in with the old password before the new one is chosen |
+| T10 | Somebody who knew the password is signed in when the owner resets it | The sessions from before stay, for up to 10 hours while they are used, unless the owner ticks *Sign out from other devices* on the page of the new password, which does not say so | The reset flow ends every session of the account once the mailed link was followed, whatever that page sends, and nobody can have an offline token, which would survive it. The box is ticked as well, for somebody who signs in with the old password before the new one is chosen |
 | T11 | Somebody's provider login names another person's address, which the provider has not verified | A new account with that address waits for the mailed link. When the owner of the address follows it, the account is verified without asking for a password, because an account from a provider needs none, and it opens for the provider login of whoever made it | The login is refused before the first-login flow starts: the ID token has to say `email_verified` `true` |
 
 What stays open:
@@ -294,7 +294,10 @@ Keycloak serves Prometheus metrics itself, with its own (Micrometer) names such 
 The realm file is imported only into an empty database. A Keycloak whose realm is older keeps it as it was, and the
 settings that came later are never read. Locally, `docker compose down -v` and a new start import the current file.
 Where the data must stay, make the change once by hand: in the admin console, or with `kcadm.sh` in a shell inside
-the container, which has every setting in its environment already. Log in first, and remove the file at the end:
+the container, which has every setting in its environment already. In the cluster only the second works: the gateway answers
+`/admin` and `/realms/master` with 403, and through a port-forward the console still sends the browser to the public host to
+sign in. The flows and the user profile have no commands here, only clicks; a realm that lacks them there is better imported
+again, or gets them with `$kcadm create authentication/flows` and `.../executions`. Log in first, and remove the file at the end:
 
 ```bash
 kcadm=/opt/keycloak/bin/kcadm.sh
@@ -400,11 +403,13 @@ $kcadm create authentication/flows/reset%20credentials/copy -r chance "${cfg[@]}
 $kcadm create "$flow/executions/execution" -r chance "${cfg[@]}" -s provider=user-session-limits
 step=$($kcadm get "$flow/executions" -r chance "${cfg[@]}" --fields id,providerId --format csv --noquotes \
   | sed -n 's/,user-session-limits$//p')
+# In one go: without its settings the step would let every session live, and the flow must not be used like that.
 $kcadm create "authentication/executions/$step/config" -r chance "${cfg[@]}" \
   -s 'alias=chance reset credentials no other sessions' -s config.userRealmLimit=1 -s config.userClientLimit=0 \
-  -s 'config.behavior=Terminate oldest session'
-$kcadm update "$flow/executions" -r chance "${cfg[@]}" -n -b "{\"id\": \"$step\", \"requirement\": \"REQUIRED\", \"priority\": 25}"
-$kcadm update realms/chance "${cfg[@]}" -s 'resetCredentialsFlow=chance reset credentials'
+  -s 'config.behavior=Terminate oldest session' \
+  && $kcadm update "$flow/executions" -r chance "${cfg[@]}" -n -b "{\"id\": \"$step\", \"requirement\": \"REQUIRED\", \"priority\": 25}" \
+  && $kcadm update realms/chance "${cfg[@]}" -s 'resetCredentialsFlow=chance reset credentials' \
+  || echo "Nothing was bound. Delete what this has made (console, Authentication) and begin again"
 $kcadm get "$flow/executions" -r chance "${cfg[@]}" --fields priority,providerId,requirement --format csv --noquotes
 ```
 
@@ -423,13 +428,14 @@ $kcadm create identity-provider/instances -r chance "${cfg[@]}" -s alias=google 
   -s providerId=google -s enabled=true -s trustEmail=true -s storeToken=false -s hideOnLogin=false \
   -s 'firstBrokerLoginFlowAlias=chance first broker login' \
   -s "config.clientId=$GOOGLE_CLIENT_ID" -s "config.clientSecret=$GOOGLE_CLIENT_SECRET" \
-  -s 'config.defaultScope=openid email profile' -s config.syncMode=IMPORT
+  -s 'config.defaultScope=openid email profile' -s config.syncMode=IMPORT \
+  -s config.filteredByClaim=true -s config.claimFilterName=email_verified -s config.claimFilterValue=true
 $kcadm get identity-provider/instances/google -r chance "${cfg[@]}"   # the secret shows as **********
 ```
 
-**Only addresses the provider has verified.** Console: *Identity providers → google*, *Verify essential claim* on,
-*Essential claim* `email_verified`, *Essential claim value* `true`. Accounts that came from Google before stay as they
-are; one that is not verified yet still waits for its mailed link and is better deleted (*Users*, its *Identity
+**Only addresses the provider has verified**, for a provider made before the block above set it. Console: *Identity
+providers → google*, *Verify essential claim* on, *Essential claim* `email_verified`, *Essential claim value* `true`.
+Accounts that came from Google before stay as they are; one that is not verified yet still waits for its mailed link and is better deleted (*Users*, its *Identity
 provider links* name Google). Sign in with a Google account once afterwards.
 
 ```bash
