@@ -225,7 +225,26 @@ export const MAX_LIFESPANS: Readonly<Record<string, number>> = {
   accessCodeLifespanLogin: 900,
   accessCodeLifespanUserAction: 300,
   actionTokenGeneratedByUserLifespan: 300,
+  // The session in the browser: how long unused, and how long at all.
+  ssoSessionIdleTimeout: 1800,
+  ssoSessionMaxLifespan: 36_000,
 };
+
+/** Further settings of the login that would weaken it without anything failing. Left out, Keycloak's own values count. */
+export const LOGIN_SETTINGS: Readonly<Record<string, unknown>> = {
+  // Wrong passwords: ten, then a minute, growing to a quarter of an hour. For good would let a stranger lock anybody out.
+  failureFactor: 10,
+  waitIncrementSeconds: 60,
+  maxFailureWaitSeconds: 900,
+  permanentLockout: false,
+  // A session that outlives the browser.
+  rememberMe: false,
+  // An address leads to one account, by a reset as by Google.
+  duplicateEmailsAllowed: false,
+};
+
+/** The only attributes of the web client. Others switch on more ways to a token, or lifetimes of its own. */
+const WEB_ATTRIBUTES = ["pkce.code.challenge.method", "post.logout.redirect.uris"];
 
 /** What the verification mail tells a person who never signed up, in its plain and its HTML part. */
 export const VERIFICATION_MAIL_WARNING = "If you did not create this account, do not click the link and ignore this mail";
@@ -381,6 +400,9 @@ function checkWebClient(web: Record<string, unknown>, problems: string[]): void 
   if (web["directAccessGrantsEnabled"] !== false) problems.push("web: password grants must be off");
   const attributes = isRecord(web["attributes"]) ? web["attributes"] : {};
   if (attributes["pkce.code.challenge.method"] !== "S256") problems.push("web: PKCE with S256 is required");
+  for (const key of Object.keys(attributes).filter((name) => !WEB_ATTRIBUTES.includes(name))) {
+    problems.push(`web: the attribute ${key} is not allowed (only ${WEB_ATTRIBUTES.join(", ")})`);
+  }
   const redirects = strings(web["redirectUris"]);
   if (redirects.length === 0 || redirects.some((uri) => !uri.startsWith("${CHANCE_WEB_URL}/"))) {
     problems.push("web: every redirect URI must start with ${CHANCE_WEB_URL}/ (no wildcards for other hosts)");
@@ -598,6 +620,10 @@ function checkPlatformAdmin(realm: Realm, problems: string[]): void {
       problems.push(`platform admin: ${key} must be a name written in the file (the user profile requires one, so the first login would ask for it)`);
     }
   }
+  const held = strings(admin["realmRoles"]);
+  if (held.some((role) => !["platform-admin", KNOWN_USER_ROLE].includes(role)) || Object.keys(isRecord(admin["clientRoles"]) ? admin["clientRoles"] : {}).length > 0) {
+    problems.push(`platform admin: holds platform-admin and ${KNOWN_USER_ROLE} and no other role (an admin role of Keycloak would open every account and the realm)`);
+  }
   const actions = strings(admin["requiredActions"]);
   if (actions.join(",") !== "UPDATE_PASSWORD") {
     problems.push(`platform admin: UPDATE_PASSWORD is its only required action (has: ${actions.join(", ") || "none"})`);
@@ -750,6 +776,8 @@ function checkRegistrationSetsPasswordAfterVerification(realm: Realm, problems: 
 
 /** Every action of REQUIRED_ACTIONS once and on, and the address proven before the password is chosen. */
 function checkRequiredActions(realm: Realm, problems: string[]): void {
+  const deletion = list(realm["requiredActions"]).filter(isRecord).find((action) => action["alias"] === "delete_account");
+  if (deletion?.["enabled"] !== false) problems.push("required action delete_account must be in the list and off (credits and shares would stay behind without an owner)");
   const actions = list(realm["requiredActions"]).filter(isRecord);
   if (actions.length === 0) {
     problems.push("requiredActions must be listed (Keycloak's defaults leave UPDATE_EMAIL off, and a user's address is then editable on the profile forms)");
@@ -1186,6 +1214,13 @@ export function checkRealm(realm: Realm): string[] {
   if (typeof policy !== "string" || !/length\((1[2-9]|[2-9]\d)\)/.test(policy)) {
     problems.push("the password policy must require at least 12 characters");
   }
+  for (const rule of ["notUsername", "notEmail"]) {
+    if (typeof policy === "string" && !policy.includes(rule)) problems.push(`the password policy must have ${rule} (everybody can guess these)`);
+  }
+  for (const [key, value] of Object.entries(LOGIN_SETTINGS)) {
+    if (realm[key] !== value) problems.push(`${key} must be ${String(value)} (has: ${shown(realm[key])})`);
+  }
+  if (realm["editUsernameAllowed"] === true) problems.push("editUsernameAllowed must be off (a user could take the name that somebody's Google login would get)");
   const lifespan = realm["accessTokenLifespan"];
   if (typeof lifespan !== "number" || lifespan > 900) problems.push("access tokens must live at most 15 minutes");
   if (realm["revokeRefreshToken"] !== true) problems.push("refresh tokens must be revoked once used");

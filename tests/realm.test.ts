@@ -117,6 +117,20 @@ describe("the checks catch a weakened realm", () => {
     ["platform-admin for everybody, the old way", (r) => (r["defaultRoles"] = ["platform-admin"]), /realm role "platform-admin" is a default role/],
     ["platform-admin inside another role", (r) => Object.assign(r["roles"]["realm"][2], { composite: true, composites: { realm: ["platform-admin"] } }), /realm role trader: a composite that contains "platform-admin"/],
     ["a default group with a role", (r) => Object.assign(r, { groups: [{ name: "all", path: "/all", realmRoles: ["platform-admin"] }], defaultGroups: ["/all"] }), /defaultGroups: the realm has no groups of its own/],
+    ["an admin role of Keycloak for the platform admin", (r) => (r["users"][1]["clientRoles"] = { "realm-management": ["realm-admin"] }), /platform admin: holds platform-admin and default-roles-chance and no other role/],
+    ["one more realm role for the platform admin", (r) => r["users"][1]["realmRoles"].push("offline_access"), /platform admin: holds platform-admin and default-roles-chance and no other role/],
+    ["a lock only after 100000 wrong passwords", (r) => (r["failureFactor"] = 100_000), /failureFactor must be 10 \(has: /],
+    ["a lock of a second", (r) => (r["maxFailureWaitSeconds"] = 1), /maxFailureWaitSeconds must be 900/],
+    ["a lock for good", (r) => (r["permanentLockout"] = true), /permanentLockout must be false/],
+    ["sessions of a year", (r) => (r["ssoSessionMaxLifespan"] = 31_536_000), /ssoSessionMaxLifespan must be a number of seconds from 1 to 36000/],
+    ["unused sessions of a year", (r) => (r["ssoSessionIdleTimeout"] = 31_536_000), /ssoSessionIdleTimeout must be a number of seconds from 1 to 1800/],
+    ["sessions that outlive the browser", (r) => (r["rememberMe"] = true), /rememberMe must be false/],
+    ["two accounts with one address", (r) => (r["duplicateEmailsAllowed"] = true), /duplicateEmailsAllowed must be false/],
+    ["user names that can be changed", (r) => (r["editUsernameAllowed"] = true), /editUsernameAllowed must be off/],
+    ["a password that is the address", (r) => (r["passwordPolicy"] = "length(12) and notUsername"), /the password policy must have notEmail/],
+    ["an access token of a day for the web app", (r) => (clientOf(r, "web")["attributes"]["access.token.lifespan"] = "86400"), /web: the attribute access\.token\.lifespan is not allowed/],
+    ["the device flow for the web app", (r) => (clientOf(r, "web")["attributes"]["oauth2.device.authorization.grant.enabled"] = "true"), /web: the attribute oauth2\.device\.authorization\.grant\.enabled is not allowed/],
+    ["users who delete their account", (r) => (r["requiredActions"].find((action: Json) => action["alias"] === "delete_account")["enabled"] = true), /delete_account must be in the list and off/],
     ["offline tokens for everybody", (r) => (r["defaultRole"] = { name: "default-roles-chance", composites: { realm: ["offline_access"] } }), /realm role "offline_access" is a default role/],
     ["offline tokens left to Keycloak's default by the scope", (r) => (r["clientScopes"] = r["clientScopes"].filter((scope: Json) => scope["name"] !== "offline_access")), /client scope "offline_access" is missing/],
     ["offline tokens left to Keycloak's default", (r) => (r["roles"]["realm"] = r["roles"]["realm"].filter((role: Json) => role["name"] !== "offline_access")), /realm role "offline_access" is missing/],
@@ -850,9 +864,9 @@ describe("account takeover protections", () => {
     expect(action(r, "VERIFY_EMAIL")["priority"]).toBeLessThan(action(r, "UPDATE_PASSWORD")["priority"]);
   });
 
-  it("keeps login pages, required action pages and mailed links short-lived, and warns in both parts of the verification mail", () => {
+  it("keeps login pages, required action pages, mailed links and sessions short-lived, and warns in both parts of the verification mail", () => {
     const r: Json = realm();
-    expect(Object.keys(MAX_LIFESPANS).sort()).toEqual(["accessCodeLifespanLogin", "accessCodeLifespanUserAction", "actionTokenGeneratedByUserLifespan"]);
+    expect(Object.keys(MAX_LIFESPANS).sort()).toEqual(["accessCodeLifespanLogin", "accessCodeLifespanUserAction", "actionTokenGeneratedByUserLifespan", "ssoSessionIdleTimeout", "ssoSessionMaxLifespan"]);
     for (const [key, longest] of Object.entries(MAX_LIFESPANS)) {
       expect(r[key], key).toBeGreaterThan(0);
       expect(r[key], key).toBeLessThanOrEqual(longest);

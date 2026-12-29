@@ -1126,11 +1126,14 @@ describe("the web app's access token", () => {
   };
   const readAccount = async (token: string): Promise<number> => (await fetch(ACCOUNT_API, { headers: { authorization: `Bearer ${token}`, accept: "application/json" } })).status;
 
-  it("is never one that outlives the session: nobody may have an offline token, by whichever client", async () => {
+  it("is never one that outlives the session: nobody holds the right to an offline token, and no client offers one", async () => {
+    const admin = await masterToken();
     const name = `offline-${randomUUID().slice(0, 8)}`;
-    await createUser(await masterToken(), name, { password: PASSWORD });
+    const id = await createUser(admin, name, { password: PASSWORD });
+    const held = await api(admin, "GET", `/users/${id}/role-mappings/realm/composite`);
+    expect((held.json as Json[]).map((role) => role["name"])).not.toContain("offline_access");
     const asked = tokensFor("chance", { grant_type: "password", client_id: "admin-cli", username: name, password: PASSWORD, scope: "openid offline_access" });
-    await expect(asked).rejects.toThrow(/Offline tokens not allowed/);
+    await expect(asked).rejects.toThrow(/invalid_scope.*offline_access/);
   });
 
   it("carries platform-admin for a platform admin and no other role, and is no token for the account API", async () => {
