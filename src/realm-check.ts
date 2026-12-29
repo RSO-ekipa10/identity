@@ -13,6 +13,13 @@ export const REALM_ROLES = ["platform-admin"] as const;
  */
 export const RETIRED_ROLES: readonly string[] = ["tenant-admin", "trader"];
 
+/**
+ * Keycloak's right to an offline token, which lives for 30 days and renews itself. A password reset ends the sessions of
+ * an account and not these, so whoever knew the old password could keep one. Unless the file has both the role and the
+ * client scope of this name, an import sets them up and puts the role into the default role (tried with Keycloak 26.8.4).
+ */
+const OFFLINE_ROLE = "offline_access";
+
 /** Audience of every token for our API; the services refuse other tokens. */
 export const API_AUDIENCE = "chance";
 
@@ -49,8 +56,11 @@ export const KNOWN_USER_ROLE = "default-roles-chance";
 /** The only steps of the browser login; another one needs a rule of its own here first. */
 const BROWSER_STEPS = ["auth-cookie", "identity-provider-redirector", "conditional-user-role", "organization", "auth-username-password-form", "conditional-user-configured", "auth-otp-form"];
 
-/** The only admin roles of the tenants service account (least privilege). */
-export const TENANTS_ADMIN_ROLES = ["manage-organizations", "manage-users", "view-users", "query-users", "view-realm"];
+/**
+ * The only admin roles of the tenants service account. The second is needed to add a member to an organization, and opens
+ * far more (README.md, "Known limitations").
+ */
+export const TENANTS_ADMIN_ROLES = ["manage-organizations", "manage-users"];
 
 /** Service accounts that only get tokens to call another service, each with the setting that holds its secret. */
 export const TOKEN_CLIENTS: Readonly<Record<string, string>> = {
@@ -215,7 +225,26 @@ export const MAX_LIFESPANS: Readonly<Record<string, number>> = {
   accessCodeLifespanLogin: 900,
   accessCodeLifespanUserAction: 300,
   actionTokenGeneratedByUserLifespan: 300,
+  // The session in the browser: how long unused, and how long at all.
+  ssoSessionIdleTimeout: 1800,
+  ssoSessionMaxLifespan: 36_000,
 };
+
+/** Further settings of the login that would weaken it without anything failing. Left out, Keycloak's own values count. */
+export const LOGIN_SETTINGS: Readonly<Record<string, unknown>> = {
+  // Wrong passwords: ten, then a minute, growing to a quarter of an hour. For good would let a stranger lock anybody out.
+  failureFactor: 10,
+  waitIncrementSeconds: 60,
+  maxFailureWaitSeconds: 900,
+  permanentLockout: false,
+  // A session that outlives the browser.
+  rememberMe: false,
+  // An address leads to one account, by a reset as by Google.
+  duplicateEmailsAllowed: false,
+};
+
+/** The only attributes of the web client. Others switch on more ways to a token, or lifetimes of its own. */
+const WEB_ATTRIBUTES = ["pkce.code.challenge.method", "post.logout.redirect.uris"];
 
 /** What the verification mail tells a person who never signed up, in its plain and its HTML part. */
 export const VERIFICATION_MAIL_WARNING = "If you did not create this account, do not click the link and ignore this mail";
@@ -371,6 +400,9 @@ function checkWebClient(web: Record<string, unknown>, problems: string[]): void 
   if (web["directAccessGrantsEnabled"] !== false) problems.push("web: password grants must be off");
   const attributes = isRecord(web["attributes"]) ? web["attributes"] : {};
   if (attributes["pkce.code.challenge.method"] !== "S256") problems.push("web: PKCE with S256 is required");
+  for (const key of Object.keys(attributes).filter((name) => !WEB_ATTRIBUTES.includes(name))) {
+    problems.push(`web: the attribute ${key} is not allowed (only ${WEB_ATTRIBUTES.join(", ")})`);
+  }
   const redirects = strings(web["redirectUris"]);
   if (redirects.length === 0 || redirects.some((uri) => !uri.startsWith("${CHANCE_WEB_URL}/"))) {
     problems.push("web: every redirect URI must start with ${CHANCE_WEB_URL}/ (no wildcards for other hosts)");
@@ -437,14 +469,15 @@ function checkProtocolMappers(name: string, owner: Record<string, unknown>, prob
 }
 
 /**
- * The realm's own client scopes: exactly one, the organization scope, with the membership mapper (claim
+ * The realm's own client scope: exactly one, the organization scope (Keycloak's offline_access is in the file for another
+ * reason, see OFFLINE_ROLE), with the membership mapper (claim
  * "organization", access and ID token) and the group mapper next to it (access and ID token, group role mappings off).
  * Roles on an organization group are copied into "realm_access" for every organization of the user, which would leak a
  * role of one organization into another, so the group mapper never adds them.
  */
 function checkOrganizationScope(realm: Realm, problems: string[]): void {
   const scopes = list(realm["clientScopes"]).filter(isRecord);
-  for (const other of scopes.filter((scope) => scope["name"] !== ORGANIZATION_SCOPE)) {
+  for (const other of scopes.filter((scope) => scope["name"] !== ORGANIZATION_SCOPE && scope["name"] !== OFFLINE_ROLE)) {
     problems.push(`client scope ${String(other["name"])}: not allowed (the realm file defines only "${ORGANIZATION_SCOPE}"; the built-in ones come from CreateDefaultClientScopes)`);
   }
   const scope = scopes.find((candidate) => candidate["name"] === ORGANIZATION_SCOPE);
@@ -587,18 +620,30 @@ function checkPlatformAdmin(realm: Realm, problems: string[]): void {
       problems.push(`platform admin: ${key} must be a name written in the file (the user profile requires one, so the first login would ask for it)`);
     }
   }
+  const held = strings(admin["realmRoles"]);
+  if (held.some((role) => !["platform-admin", KNOWN_USER_ROLE].includes(role)) || Object.keys(isRecord(admin["clientRoles"]) ? admin["clientRoles"] : {}).length > 0) {
+    problems.push(`platform admin: holds platform-admin and ${KNOWN_USER_ROLE} and no other role (an admin role of Keycloak would open every account and the realm)`);
+  }
   const actions = strings(admin["requiredActions"]);
   if (actions.join(",") !== "UPDATE_PASSWORD") {
     problems.push(`platform admin: UPDATE_PASSWORD is its only required action (has: ${actions.join(", ") || "none"})`);
   }
 }
 
-/** Nobody gets a retired role by default, and no realm role brings one along as a composite. */
+/** Roles that only a user of the file or an admin's hand may give: by default or inside another role they are everybody's. */
+const GIVEN_BY_HAND: readonly string[] = [...REALM_ROLES, OFFLINE_ROLE];
+
+/** Nobody gets a retired role, platform-admin or an offline token by default, by a group or inside another role. */
 function checkRetiredRoles(realm: Realm, problems: string[]): void {
   const defaultRole = isRecord(realm["defaultRole"]) ? realm["defaultRole"] : {};
   const defaultComposites = isRecord(defaultRole["composites"]) ? defaultRole["composites"] : {};
   // "defaultRoles" is the form older exports use; an import still honours it.
   const defaults = [...strings(defaultComposites["realm"]), ...strings(realm["defaultRoles"])];
+  for (const role of GIVEN_BY_HAND.filter((one) => defaults.includes(one))) {
+    problems.push(`realm role "${role}" is a default role (everybody who signs up would hold it)`);
+  }
+  // A group of the realm, a default one above all, hands its roles to its members. The tenants' groups are in organizations.
+  for (const key of ["groups", "defaultGroups"]) if (list(realm[key]).length > 0) problems.push(`${key}: the realm has no groups of its own`);
   for (const role of RETIRED_ROLES.filter((retired) => defaults.includes(retired))) {
     problems.push(`realm role "${role}" is a default role (retired: nobody gets it by default)`);
   }
@@ -607,6 +652,9 @@ function checkRetiredRoles(realm: Realm, problems: string[]): void {
     const composites = isRecord(role["composites"]) ? strings(role["composites"]["realm"]) : [];
     for (const retired of RETIRED_ROLES.filter((name) => composites.includes(name))) {
       problems.push(`realm role ${String(role["name"])}: a composite that contains the retired role "${retired}"`);
+    }
+    for (const hidden of GIVEN_BY_HAND.filter((name) => composites.includes(name))) {
+      problems.push(`realm role ${String(role["name"])}: a composite that contains "${hidden}"`);
     }
   }
 }
@@ -728,6 +776,8 @@ function checkRegistrationSetsPasswordAfterVerification(realm: Realm, problems: 
 
 /** Every action of REQUIRED_ACTIONS once and on, and the address proven before the password is chosen. */
 function checkRequiredActions(realm: Realm, problems: string[]): void {
+  const deletion = list(realm["requiredActions"]).filter(isRecord).find((action) => action["alias"] === "delete_account");
+  if (deletion?.["enabled"] !== false) problems.push("required action delete_account must be in the list and off (credits and shares would stay behind without an owner)");
   const actions = list(realm["requiredActions"]).filter(isRecord);
   if (actions.length === 0) {
     problems.push("requiredActions must be listed (Keycloak's defaults leave UPDATE_EMAIL off, and a user's address is then editable on the profile forms)");
@@ -1164,6 +1214,13 @@ export function checkRealm(realm: Realm): string[] {
   if (typeof policy !== "string" || !/length\((1[2-9]|[2-9]\d)\)/.test(policy)) {
     problems.push("the password policy must require at least 12 characters");
   }
+  for (const rule of ["notUsername", "notEmail"]) {
+    if (typeof policy === "string" && !policy.includes(rule)) problems.push(`the password policy must have ${rule} (everybody can guess these)`);
+  }
+  for (const [key, value] of Object.entries(LOGIN_SETTINGS)) {
+    if (realm[key] !== value) problems.push(`${key} must be ${String(value)} (has: ${shown(realm[key])})`);
+  }
+  if (realm["editUsernameAllowed"] === true) problems.push("editUsernameAllowed must be off (a user could take the name that somebody's Google login would get)");
   const lifespan = realm["accessTokenLifespan"];
   if (typeof lifespan !== "number" || lifespan > 900) problems.push("access tokens must live at most 15 minutes");
   if (realm["revokeRefreshToken"] !== true) problems.push("refresh tokens must be revoked once used");
@@ -1174,6 +1231,10 @@ export function checkRealm(realm: Realm): string[] {
 
   const roles = isRecord(realm["roles"]) ? list(realm["roles"]["realm"]).filter(isRecord).map((role) => role["name"]) : [];
   for (const role of REALM_ROLES) if (!roles.includes(role)) problems.push(`realm role "${role}" is missing`);
+  const scopeNames = list(realm["clientScopes"]).filter(isRecord).map((scope) => scope["name"]);
+  for (const [kind, names] of [["realm role", roles], ["client scope", scopeNames]] as const) {
+    if (!names.includes(OFFLINE_ROLE)) problems.push(`${kind} "${OFFLINE_ROLE}" is missing (an import would give the role to everybody)`);
+  }
   checkRetiredRoles(realm, problems);
   checkOrganizationScope(realm, problems);
 

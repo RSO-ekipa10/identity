@@ -76,9 +76,12 @@ probes:
     path: /health/started
     periodSeconds: 5
     failureThreshold: 60
+  # Readiness asks the database on one of the threads that serve the requests, so behind a wave of sign-ins it waits its
+  # turn. Within the usual second it would miss, and the only Pod would leave the Service while it works.
   readiness:
     path: /health/ready
     periodSeconds: 10
+    timeoutSeconds: 10
     failureThreshold: 3
   liveness:
     path: /health/live

@@ -1105,9 +1105,8 @@ describe("the market-maker, markets and tenants-markets service accounts", () =>
     const token = claims(await tenantsToken());
     expect([token["aud"]].flat()).not.toContain("chance");
     expect(token["realm_access"]).toBeUndefined();
-    // view-users brings query-groups along.
     expect(Object.keys(token["resource_access"])).toEqual(["realm-management"]);
-    expect([...token["resource_access"]["realm-management"]["roles"]].sort()).toEqual([...TENANTS_ADMIN_ROLES, "query-groups"].sort());
+    expect([...token["resource_access"]["realm-management"]["roles"]].sort()).toEqual([...TENANTS_ADMIN_ROLES].sort());
   });
 });
 
@@ -1126,6 +1125,16 @@ describe("the web app's access token", () => {
     return tokenFor("chance", { grant_type: "authorization_code", client_id: clientId, code, redirect_uri: redirectUri, code_verifier: verifier });
   };
   const readAccount = async (token: string): Promise<number> => (await fetch(ACCOUNT_API, { headers: { authorization: `Bearer ${token}`, accept: "application/json" } })).status;
+
+  it("is never one that outlives the session: nobody holds the right to an offline token, and no client offers one", async () => {
+    const admin = await masterToken();
+    const name = `offline-${randomUUID().slice(0, 8)}`;
+    const id = await createUser(admin, name, { password: PASSWORD });
+    const held = await api(admin, "GET", `/users/${id}/role-mappings/realm/composite`);
+    expect((held.json as Json[]).map((role) => role["name"])).not.toContain("offline_access");
+    const asked = tokensFor("chance", { grant_type: "password", client_id: "admin-cli", username: name, password: PASSWORD, scope: "openid offline_access" });
+    await expect(asked).rejects.toThrow(/invalid_scope.*offline_access/);
+  });
 
   it("carries platform-admin for a platform admin and no other role, and is no token for the account API", async () => {
     const admin = await masterToken();

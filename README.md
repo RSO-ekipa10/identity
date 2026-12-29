@@ -27,10 +27,10 @@ get service tokens of their own without admin rights, which the other services a
 |---|---|
 | Organizations | On: one organization per tenant, its alias is the tenant id; a user may be a member of several |
 | Organization groups | `tenant-admin` (runs the tenant, does not trade) and `trader` in every organization; the tenants service creates them and moves members between them. The groups hold **no role mappings**: Keycloak would copy them into `realm_access` for every organization of the user, so a role of one organization would show up in a token for another |
-| Realm roles | `platform-admin` (creates tenants). `tenant-admin` and `trader` are retired: no service reads them, and the realm check refuses them as default roles, inside a composite and on any user |
-| Client scope `chance-organization` | The only scope the realm file defines (the built-in ones come from `CreateDefaultClientScopes`): the organization membership mapper (claim `organization`, access and ID token, neither the id nor the attributes) and the organization group membership mapper (access and ID token, group role mappings off). It stands in for the built-in `organization` scope, which an import cannot give the group mapper |
+| Realm roles | `platform-admin` (creates tenants). `tenant-admin` and `trader` are retired: no service reads them, and the realm check refuses them as default roles, inside a composite and on any user. Nobody has `offline_access`: a password reset does not end offline tokens, so one made with the old password would keep the account's profile open for a month. The file has the role and the client scope of that name only because an import would otherwise give the role to everybody |
+| Client scope `chance-organization` | The only scope of our own (`offline_access` is in the file so that nobody gets it, the other built-in ones come from `CreateDefaultClientScopes`): the organization membership mapper (claim `organization`, access and ID token, neither the id nor the attributes) and the organization group membership mapper (access and ID token, group role mappings off). It stands in for the built-in `organization` scope, which an import cannot give the group mapper |
 | Client `web` | Public client of the web app: authorization code flow with PKCE (S256) only, redirects and origin only at `CHANCE_WEB_URL`; default scope `chance-organization`, never the built-in `organization`, asked for as `chance-organization:<alias>` so that exactly one organization is in the token; the audience `chance` in the access token; no offline tokens (they would outlive the logout) and no `kc-admin-api` scope |
-| Client `tenants` | Confidential service account of the tenants service, client credentials only; admin roles `manage-organizations`, `manage-users`, `view-users`, `query-users`, `view-realm`; scopes `basic`, `roles` and `kc-admin-api` (since Keycloak 26.8 the Admin REST API answers 401 to a token without it) |
+| Client `tenants` | Confidential service account of the tenants service, client credentials only; admin roles `manage-organizations` and `manage-users` (what the second opens: "Known limitations"); scopes `basic`, `roles` and `kc-admin-api` (since Keycloak 26.8 the Admin REST API answers 401 to a token without it) |
 | Client `payments` | Confidential service account of the payments service, client credentials only, for its calls to trading. **No** admin role of any kind and no `kc-admin-api` scope, so the Admin REST API refuses its token; scopes `basic` and `roles` only; an audience mapper puts `chance` into its access token, which is why the other services accept it |
 | Client `market-maker`, client `markets` | Confidential service accounts like `payments`: client credentials only, no admin role, no `kc-admin-api`, scopes `basic` and `roles`, an audience mapper for `chance`. Their tokens call trading's internal API (the bot's book and offers; funding a market) |
 | Client `tenants-markets` | Confidential service account like `payments`, used by the tenants service only for its calls to the admission endpoint of markets: audience `chance`, no Admin REST API access. The client `tenants` holds the admin roles and carries no audience mapper, so no service accepts its token |
@@ -38,7 +38,7 @@ get service tokens of their own without admin rights, which the other services a
 | Roles in tokens | *Full scope allowed* is off on every client (Keycloak's default is on, and 26.8 warns that the switch will go). A token carries only the roles mapped for its client, as far as the user has them: `platform-admin` for `web` (`scopeMappings`), the five admin roles above for `tenants` (`clientScopeMappings`), none for the others. With full scope every token would carry the roles of Keycloak's account API and its audience `account`, and each service that is sent a user's token could change that person's profile there. The realm check refuses full scope and any other mapping |
 | First platform admin | The user `PLATFORM_ADMIN_USERNAME` with the address `PLATFORM_ADMIN_EMAIL`, imported as verified, the name `Platform Admin` and a temporary password. Its first login asks for a new password and nothing else: no address, no name, no mail, so it works before any mail relay does. The realm check refuses a missing or literal address, an unverified one, an empty name and any further required action |
 | Sign-up | Anyone may register (`registrationAllowed`); a client opens the form directly with `prompt=create`. The form belongs to the realm's own flow `chance registration` (`registrationFlow`) and asks for the profile and **no password**: with `verifyEmail` on, the flow's password step only gives the new account the required action `UPDATE_PASSWORD`, which runs after `VERIFY_EMAIL`. Whoever follows the mailed link chooses the password, in any browser, and the session that signed up ends without one. The realm check refuses Keycloak's built-in flow (the file cannot state its steps), a step beside the form, a missing or disabled password step and its option `always_set_password_on_register_form`: a password typed into the form by whoever signed up would still open the account after the owner of the address followed the link |
-| E-mail verification | `verifyEmail` is on: Keycloak mails a new address a link, and the token's `email_verified` is `true` only once the link was followed. The tenants service lets only a verified address create an organization. The mail server is the realm's `smtpServer`; its host, port, sender, encryption and login are `${SMTP_...}` placeholders, and the realm check refuses a literal one and any further key. Keycloak sends a mail inside the request, so it waits 3 s for the relay, not its usual 10 s: ten sign-ups at a relay that hangs would otherwise take all its threads for that long, and nobody could sign in. The mail's text is the realm's own (`localizationTexts.en`): it says that the link also sets the password and tells a person who never signed up to leave it alone; the realm check wants the link and that sentence in the plain and in the HTML part |
+| E-mail verification | `verifyEmail` is on: Keycloak mails a new address a link, and the token's `email_verified` is `true` only once the link was followed. The tenants service lets only a verified address create an organization. The mail server is the realm's `smtpServer`; its host, port, sender, encryption and login are `${SMTP_...}` placeholders, and the realm check refuses a literal one and any further key. Keycloak sends a mail inside the request, so it waits 3 s for each answer of the relay, not its usual 10 s: ten sign-ups at a relay that hangs would otherwise take all its threads for that long, and nobody could sign in. A relay that is slow with every answer still holds a sign-up for longer. The mail's text is the realm's own (`localizationTexts.en`): it says that the link also sets the password and tells a person who never signed up to leave it alone; the realm check wants the link and that sentence in the plain and in the HTML part |
 | Required actions | Listed in full, because a file that lists any replaces Keycloak's defaults. `VERIFY_EMAIL` (priority 50) runs before `UPDATE_PASSWORD` (57), as in Keycloak 26.8.2's defaults, and the realm check holds that order. `UPDATE_EMAIL` is **on**, where Keycloak adds it switched off: the profile forms and the account console then show a user's address read-only, and a change would go through a link mailed to the new address. The image names the feature behind it (`KC_FEATURES=update-email`). `TERMS_AND_CONDITIONS` and `delete_account` stay off |
 | A user's own address | Users do not change it; an admin does on request. The link of Keycloak's e-mail change works for whoever follows it, in any browser, and moves the asking account to that address as verified. So the link expires after one second (realm attribute `actionTokenGeneratedByUserLifespan.update-email` = `1`) and the mail to the new address does not carry it: the realm's text says that nothing was changed. The realm check allows only this attribute and `CreateDefaultClientScopes` (a lifetime per kind of link would override the 5 minutes above) and wants `internationalizationEnabled` off, because the realm's mail texts exist in English only |
 | Lifetimes | A login page works for 15 minutes (`accessCodeLifespanLogin` 900, Keycloak's default is 30), the page of a required action for 5 (`accessCodeLifespanUserAction` 300) and a link mailed at a user's request for 5 (`actionTokenGeneratedByUserLifespan` 300). The realm check refuses longer ones |
@@ -70,7 +70,7 @@ the chart's ConfigMap and the secret ones from the Secret `identity-env` (organi
 |---|---|---|
 | `KC_DB_URL` | no | JDBC URL of Keycloak's own database, e.g. `jdbc:postgresql://postgres:5432/keycloak` |
 | `KC_DB_USERNAME`, `KC_DB_PASSWORD` | **yes** | Its login |
-| `KC_DB_POOL_MAX_SIZE`, `KC_HTTP_POOL_MAX_THREADS` | no | Optional; the chart sets `15` and `10`. Connections to the database, below the 20 of the role `keycloak` in the chart of `database` (Keycloak's own maximum is 100, and the ones over the limit are refused), and requests at a time, fewer than the connections, because each holds one while it hashes a password. A wave of sign-ins then waits instead of failing |
+| `KC_DB_POOL_MAX_SIZE`, `KC_HTTP_POOL_MAX_THREADS` | no | Optional; the chart sets `15` and `10`. Connections to the database, below the 20 of the role `keycloak` in the chart of `database` (Keycloak's own maximum is 100, and the ones over the limit are refused), and requests at a time, fewer than the connections, because each holds one while it hashes a password. A wave of sign-ins then waits instead of failing, and the readiness probe, which needs a thread too, waits with it for up to 10 s |
 | `KC_HOSTNAME` | no | Public address as the browser sees it; also the issuer of every token |
 | `KC_BOOTSTRAP_ADMIN_USERNAME`, `KC_BOOTSTRAP_ADMIN_PASSWORD` | **yes** | Temporary admin of the master realm, used only when the master realm is created |
 | `CHANCE_WEB_URL` | no | Where the web app runs (redirect URIs and web origin of the client `web`) |
@@ -173,7 +173,7 @@ for Google.
 | T7 | Google with the platform admin's address | The first-login flow finds the admin by its address | The admin's password, as for every account. *Forgot Password?* on that page mails the admin's address, so whoever reads that mailbox and holds a Google account with the address can link it |
 | T8 | A service that trusts `email_verified` | The claim is `true` once the address was verified, by the mailed link or by Google (`trustEmail`) | Unchanged: the other rows keep a verified address with its owner. The tenants service lets only a verified address create an organization |
 | T9 | Somebody signs up under the user name a person's first Google login would get, or with that person's address as the user name | `idp-create-user-if-unique` looks for an account by the address and then by the user name the new account would take from the provider; a match sends the login to *Account already exists* for an account that is not the person's | Google users are named `google.<Google's id of the account>`, and the user profile refuses `@` in a user name, so a sign-up can take neither the address nor a name somebody could guess. The one user the import brings in, the platform admin, gets its name from `PLATFORM_ADMIN_USERNAME`, which the entrypoint and the chart refuse with `@` |
-| T10 | Somebody who knew the password is signed in when the owner resets it | The sessions from before stay, for up to 10 hours while they are used, unless the owner ticks *Sign out from other devices* on the page of the new password, which does not say so | The reset flow ends every session of the account once the mailed link was followed, whatever that page sends. The box is ticked as well, for somebody who signs in with the old password before the new one is chosen |
+| T10 | Somebody who knew the password is signed in when the owner resets it | The sessions from before stay, for up to 10 hours while they are used, unless the owner ticks *Sign out from other devices* on the page of the new password, which does not say so | The reset flow ends every session of the account once the mailed link was followed, whatever that page sends, and nobody can have an offline token, which would survive it. The box is ticked as well, for somebody who signs in with the old password before the new one is chosen |
 | T11 | Somebody's provider login names another person's address, which the provider has not verified | A new account with that address waits for the mailed link. When the owner of the address follows it, the account is verified without asking for a password, because an account from a provider needs none, and it opens for the provider login of whoever made it | The login is refused before the first-login flow starts: the ID token has to say `email_verified` `true` |
 
 What stays open:
@@ -238,7 +238,7 @@ for that name equal to the user profile's.
 
 The integration tests start `compose.yaml` and check what the services rely on: the issuer and its signing keys,
 health and metrics on the management port only, the filled-in placeholders, what the `tenants` service account may
-and may not do (organizations, members and their role groups, nothing else) and that its token lacks the audience
+and may not do (organizations, members and their role groups; not the realm, its clients or `master`) and that its token lacks the audience
 `chance`, that the tokens of `payments`, `markets`, `market-maker` and `tenants-markets` carry the audience but no
 role, and that a member's access token holds the requested organization with the member's group there, while the
 role in another organization stays out of it. The web app's own client is signed in to with PKCE: its token carries
@@ -294,7 +294,10 @@ Keycloak serves Prometheus metrics itself, with its own (Micrometer) names such 
 The realm file is imported only into an empty database. A Keycloak whose realm is older keeps it as it was, and the
 settings that came later are never read. Locally, `docker compose down -v` and a new start import the current file.
 Where the data must stay, make the change once by hand: in the admin console, or with `kcadm.sh` in a shell inside
-the container, which has every setting in its environment already. Log in first, and remove the file at the end:
+the container, which has every setting in its environment already. In the cluster only the second works: the gateway answers
+`/admin` and `/realms/master` with 403, and through a port-forward the console still sends the browser to the public host to
+sign in. The flows and the user profile have no commands here, only clicks; a realm that lacks them there is better imported
+again, or gets them with `$kcadm create authentication/flows` and `.../executions`. Log in first, and remove the file at the end:
 
 ```bash
 kcadm=/opt/keycloak/bin/kcadm.sh
@@ -381,6 +384,14 @@ $kcadm update realms/chance "${cfg[@]}" -s revokeRefreshToken=true -s refreshTok
 $kcadm get realms/chance "${cfg[@]}" --fields revokeRefreshToken,refreshTokenMaxReuse
 ```
 
+**No offline tokens.** Console: *Realm settings → User registration → Default roles*, *Unassign* `offline_access`. Offline
+sessions from before are under *Sessions*.
+
+```bash
+$kcadm remove-roles -r chance "${cfg[@]}" --rname default-roles-chance --rolename offline_access
+$kcadm get-roles -r chance "${cfg[@]}" --rname default-roles-chance --fields name --format csv --noquotes
+```
+
 **A reset that ends the other sessions.** Console: *Authentication → Flows → reset credentials → Duplicate* as
 `chance reset credentials`; in the copy *Add step → User session count limiter*, moved to right below *Send Reset
 Email* and *Required*, with the settings *Maximum concurrent sessions for each user within this realm* 1, the one per
@@ -392,11 +403,13 @@ $kcadm create authentication/flows/reset%20credentials/copy -r chance "${cfg[@]}
 $kcadm create "$flow/executions/execution" -r chance "${cfg[@]}" -s provider=user-session-limits
 step=$($kcadm get "$flow/executions" -r chance "${cfg[@]}" --fields id,providerId --format csv --noquotes \
   | sed -n 's/,user-session-limits$//p')
+# In one go: without its settings the step would let every session live, and the flow must not be used like that.
 $kcadm create "authentication/executions/$step/config" -r chance "${cfg[@]}" \
   -s 'alias=chance reset credentials no other sessions' -s config.userRealmLimit=1 -s config.userClientLimit=0 \
-  -s 'config.behavior=Terminate oldest session'
-$kcadm update "$flow/executions" -r chance "${cfg[@]}" -n -b "{\"id\": \"$step\", \"requirement\": \"REQUIRED\", \"priority\": 25}"
-$kcadm update realms/chance "${cfg[@]}" -s 'resetCredentialsFlow=chance reset credentials'
+  -s 'config.behavior=Terminate oldest session' \
+  && $kcadm update "$flow/executions" -r chance "${cfg[@]}" -n -b "{\"id\": \"$step\", \"requirement\": \"REQUIRED\", \"priority\": 25}" \
+  && $kcadm update realms/chance "${cfg[@]}" -s 'resetCredentialsFlow=chance reset credentials' \
+  || echo "Nothing was bound. Delete what this has made (console, Authentication) and begin again"
 $kcadm get "$flow/executions" -r chance "${cfg[@]}" --fields priority,providerId,requirement --format csv --noquotes
 ```
 
@@ -415,13 +428,14 @@ $kcadm create identity-provider/instances -r chance "${cfg[@]}" -s alias=google 
   -s providerId=google -s enabled=true -s trustEmail=true -s storeToken=false -s hideOnLogin=false \
   -s 'firstBrokerLoginFlowAlias=chance first broker login' \
   -s "config.clientId=$GOOGLE_CLIENT_ID" -s "config.clientSecret=$GOOGLE_CLIENT_SECRET" \
-  -s 'config.defaultScope=openid email profile' -s config.syncMode=IMPORT
+  -s 'config.defaultScope=openid email profile' -s config.syncMode=IMPORT \
+  -s config.filteredByClaim=true -s config.claimFilterName=email_verified -s config.claimFilterValue=true
 $kcadm get identity-provider/instances/google -r chance "${cfg[@]}"   # the secret shows as **********
 ```
 
-**Only addresses the provider has verified.** Console: *Identity providers → google*, *Verify essential claim* on,
-*Essential claim* `email_verified`, *Essential claim value* `true`. Accounts that came from Google before stay as they
-are; one that is not verified yet still waits for its mailed link and is better deleted (*Users*, its *Identity
+**Only addresses the provider has verified**, for a provider made before the block above set it. Console: *Identity
+providers → google*, *Verify essential claim* on, *Essential claim* `email_verified`, *Essential claim value* `true`.
+Accounts that came from Google before stay as they are; one that is not verified yet still waits for its mailed link and is better deleted (*Users*, its *Identity
 provider links* name Google). Sign in with a Google account once afterwards.
 
 ```bash
@@ -431,7 +445,7 @@ $kcadm get users -r chance "${cfg[@]}" -q emailVerified=false -q idpAlias=google
 ```
 
 **Roles in tokens.** Console, for the client `web`: *Clients → web → Client scopes → web-dedicated → Scope*, *Assign
-role* `platform-admin`, then *Full scope allowed* off. The same for `tenants` with its five `realm-management` roles,
+role* `platform-admin`, then *Full scope allowed* off. The same for `tenants` with its two `realm-management` roles,
 and the switch alone for `payments`, `markets`, `market-maker` and `tenants-markets`. The mappings come first: without
 them the platform admin would lose the admin pages, and the tenants service the Admin REST API, until they are made.
 Tokens from before live 5 minutes at most. The commands map for `tenants` the admin roles its account holds already:
@@ -450,12 +464,29 @@ done
 $kcadm get clients -r chance "${cfg[@]}" --fields clientId,fullScopeAllowed --format csv --noquotes
 ```
 
+**Fewer rights for `tenants`.** Console: *Clients → tenants → Service accounts roles*, *Unassign* everything of
+`realm-management` but `manage-organizations` and `manage-users`; the same under *Client scopes → tenants-dedicated → Scope*.
+
+```bash
+$kcadm remove-roles -r chance "${cfg[@]}" --uusername service-account-tenants --cclientid realm-management \
+  --rolename view-users --rolename query-users --rolename view-realm
+$kcadm get "clients/$tenants/scope-mappings/clients/$admin" -r chance "${cfg[@]}" --fields id,name --format csv --noquotes \
+  | sed -n 's/^\(.*\),\(view-users\|query-users\|view-realm\)$/{"id": "\1", "name": "\2"}/p' | paste -sd, | sed 's/.*/[&]/' \
+  | $kcadm delete "clients/$tenants/scope-mappings/clients/$admin" -r chance "${cfg[@]}" -f -
+$kcadm get-roles -r chance "${cfg[@]}" --uusername service-account-tenants --cclientid realm-management --fields name --format csv --noquotes
+$kcadm get "clients/$tenants/scope-mappings/clients/$admin" -r chance "${cfg[@]}" --fields name --format csv --noquotes
+```
+
+(`tenants` and `admin` are the ids of the block before.)
+
 ## Known limitations
 
-- `manage-users` lets the `tenants` account give any user any realm role, `platform-admin` included (Keycloak's own
-  admin roles excepted). The tenants service sets no realm role at all, it only moves members between the groups of
-  an organization, and it is the only holder of that secret; fine-grained admin permissions (version 2) could take the
-  realm roles out of its reach.
+- The secret of `tenants` opens every account, the platform admin's included. Its role `manage-users`, without which
+  Keycloak lets it add no member to an organization, also lets it set anybody's password, delete a user, link a Google account
+  to a user, sign everybody out and give any realm role, `platform-admin` included (Keycloak's own admin roles
+  excepted). It cannot change the realm or read clients and their secrets. The tenants service does none of this: it
+  moves members between the groups of an organization, and it is the only holder of the secret; fine-grained admin
+  permissions (version 2) could narrow it.
 - One replica only (local cache). A second one needs the distributed cache and a load-balancer-friendly setup.
 - The Google client is made at deploy, and both of its settings are required: until `GOOGLE_CLIENT_ID` and
   `GOOGLE_CLIENT_SECRET` are in `IDENTITY_ENV`, Keycloak does not start (exit 64).

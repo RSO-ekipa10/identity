@@ -266,6 +266,10 @@
       {
         "name": "trader",
         "description": "Retired (token contract v2): the tenant role is the member's group /trader of the organization. No service reads this realm role and nobody is given it"
+      },
+      {
+        "name": "offline_access",
+        "description": "Keycloak's right to a token that outlives the session. Nobody is given it"
       }
     ]
   },
@@ -311,6 +315,15 @@
           }
         }
       ]
+    },
+    {
+      "name": "offline_access",
+      "description": "Nobody can ask for it. Named here because an import that does not find it gives the role of the same name to everybody",
+      "protocol": "openid-connect",
+      "attributes": {
+        "consent.screen.text": "${offlineAccessScopeConsentText}",
+        "display.on.consent.screen": "true"
+      }
     }
   ],
   "clients": [
@@ -499,7 +512,7 @@
   ],
   "clientScopeMappings": {
     "realm-management": [
-      { "client": "tenants", "roles": ["manage-organizations", "manage-users", "view-users", "query-users", "view-realm"] }
+      { "client": "tenants", "roles": ["manage-organizations", "manage-users"] }
     ]
   },
   "identityProviders": [
@@ -544,7 +557,7 @@
       "enabled": true,
       "serviceAccountClientId": "tenants",
       "clientRoles": {
-        "realm-management": ["manage-organizations", "manage-users", "view-users", "query-users", "view-realm"]
+        "realm-management": ["manage-organizations", "manage-users"]
       }
     },
     {
