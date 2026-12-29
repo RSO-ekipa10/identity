@@ -346,7 +346,7 @@ describe("the roles in the tokens", () => {
     ["platform-admin for a service", (r) => r["scopeMappings"].push({ client: "payments", roles: ["platform-admin"] }), /^payments: its tokens must not carry the role platform-admin/],
     ["a role for every client with the organization scope", (r) => r["scopeMappings"].push({ clientScope: "chance-organization", roles: ["platform-admin"] }), /^chance-organization: its tokens must not carry the role platform-admin/],
     ["a platform admin whose token does not say so", (r) => delete r["scopeMappings"], /^web: a scope mapping for the role platform-admin is missing/],
-    ["an admin role of tenants that its token lacks", (r) => adminRoles(r)["roles"].pop(), /^tenants: a scope mapping for the role realm-management\/view-realm is missing/],
+    ["an admin role of tenants that its token lacks", (r) => adminRoles(r)["roles"].pop(), /^tenants: a scope mapping for the role realm-management\/manage-users is missing/],
     ["no admin roles in the token of tenants", (r) => delete r["clientScopeMappings"], /^tenants: a scope mapping for the role realm-management\/manage-organizations is missing/],
   ];
 

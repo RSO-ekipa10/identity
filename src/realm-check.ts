@@ -56,8 +56,11 @@ export const KNOWN_USER_ROLE = "default-roles-chance";
 /** The only steps of the browser login; another one needs a rule of its own here first. */
 const BROWSER_STEPS = ["auth-cookie", "identity-provider-redirector", "conditional-user-role", "organization", "auth-username-password-form", "conditional-user-configured", "auth-otp-form"];
 
-/** The only admin roles of the tenants service account (least privilege). */
-export const TENANTS_ADMIN_ROLES = ["manage-organizations", "manage-users", "view-users", "query-users", "view-realm"];
+/**
+ * The only admin roles of the tenants service account. The second is needed to add a member to an organization, and opens
+ * far more (README.md, "Known limitations").
+ */
+export const TENANTS_ADMIN_ROLES = ["manage-organizations", "manage-users"];
 
 /** Service accounts that only get tokens to call another service, each with the setting that holds its secret. */
 export const TOKEN_CLIENTS: Readonly<Record<string, string>> = {

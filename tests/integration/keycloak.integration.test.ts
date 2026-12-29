@@ -1105,9 +1105,8 @@ describe("the market-maker, markets and tenants-markets service accounts", () =>
     const token = claims(await tenantsToken());
     expect([token["aud"]].flat()).not.toContain("chance");
     expect(token["realm_access"]).toBeUndefined();
-    // view-users brings query-groups along.
     expect(Object.keys(token["resource_access"])).toEqual(["realm-management"]);
-    expect([...token["resource_access"]["realm-management"]["roles"]].sort()).toEqual([...TENANTS_ADMIN_ROLES, "query-groups"].sort());
+    expect([...token["resource_access"]["realm-management"]["roles"]].sort()).toEqual([...TENANTS_ADMIN_ROLES].sort());
   });
 });
 

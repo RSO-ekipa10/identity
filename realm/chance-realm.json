@@ -512,7 +512,7 @@
   ],
   "clientScopeMappings": {
     "realm-management": [
-      { "client": "tenants", "roles": ["manage-organizations", "manage-users", "view-users", "query-users", "view-realm"] }
+      { "client": "tenants", "roles": ["manage-organizations", "manage-users"] }
     ]
   },
   "identityProviders": [
@@ -557,7 +557,7 @@
       "enabled": true,
       "serviceAccountClientId": "tenants",
       "clientRoles": {
-        "realm-management": ["manage-organizations", "manage-users", "view-users", "query-users", "view-realm"]
+        "realm-management": ["manage-organizations", "manage-users"]
       }
     },
     {

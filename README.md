@@ -30,7 +30,7 @@ get service tokens of their own without admin rights, which the other services a
 | Realm roles | `platform-admin` (creates tenants). `tenant-admin` and `trader` are retired: no service reads them, and the realm check refuses them as default roles, inside a composite and on any user. Nobody has `offline_access`: a password reset does not end offline tokens, so one made with the old password would keep the account's profile open for a month. The file has the role and the client scope of that name only because an import would otherwise give the role to everybody |
 | Client scope `chance-organization` | The only scope of our own (`offline_access` is in the file so that nobody gets it, the other built-in ones come from `CreateDefaultClientScopes`): the organization membership mapper (claim `organization`, access and ID token, neither the id nor the attributes) and the organization group membership mapper (access and ID token, group role mappings off). It stands in for the built-in `organization` scope, which an import cannot give the group mapper |
 | Client `web` | Public client of the web app: authorization code flow with PKCE (S256) only, redirects and origin only at `CHANCE_WEB_URL`; default scope `chance-organization`, never the built-in `organization`, asked for as `chance-organization:<alias>` so that exactly one organization is in the token; the audience `chance` in the access token; no offline tokens (they would outlive the logout) and no `kc-admin-api` scope |
-| Client `tenants` | Confidential service account of the tenants service, client credentials only; admin roles `manage-organizations`, `manage-users`, `view-users`, `query-users`, `view-realm`; scopes `basic`, `roles` and `kc-admin-api` (since Keycloak 26.8 the Admin REST API answers 401 to a token without it) |
+| Client `tenants` | Confidential service account of the tenants service, client credentials only; admin roles `manage-organizations` and `manage-users` (what the second opens: "Known limitations"); scopes `basic`, `roles` and `kc-admin-api` (since Keycloak 26.8 the Admin REST API answers 401 to a token without it) |
 | Client `payments` | Confidential service account of the payments service, client credentials only, for its calls to trading. **No** admin role of any kind and no `kc-admin-api` scope, so the Admin REST API refuses its token; scopes `basic` and `roles` only; an audience mapper puts `chance` into its access token, which is why the other services accept it |
 | Client `market-maker`, client `markets` | Confidential service accounts like `payments`: client credentials only, no admin role, no `kc-admin-api`, scopes `basic` and `roles`, an audience mapper for `chance`. Their tokens call trading's internal API (the bot's book and offers; funding a market) |
 | Client `tenants-markets` | Confidential service account like `payments`, used by the tenants service only for its calls to the admission endpoint of markets: audience `chance`, no Admin REST API access. The client `tenants` holds the admin roles and carries no audience mapper, so no service accepts its token |
@@ -238,7 +238,7 @@ for that name equal to the user profile's.
 
 The integration tests start `compose.yaml` and check what the services rely on: the issuer and its signing keys,
 health and metrics on the management port only, the filled-in placeholders, what the `tenants` service account may
-and may not do (organizations, members and their role groups, nothing else) and that its token lacks the audience
+and may not do (organizations, members and their role groups; not the realm, its clients or `master`) and that its token lacks the audience
 `chance`, that the tokens of `payments`, `markets`, `market-maker` and `tenants-markets` carry the audience but no
 role, and that a member's access token holds the requested organization with the member's group there, while the
 role in another organization stays out of it. The web app's own client is signed in to with PKCE: its token carries
@@ -439,7 +439,7 @@ $kcadm get users -r chance "${cfg[@]}" -q emailVerified=false -q idpAlias=google
 ```
 
 **Roles in tokens.** Console, for the client `web`: *Clients → web → Client scopes → web-dedicated → Scope*, *Assign
-role* `platform-admin`, then *Full scope allowed* off. The same for `tenants` with its five `realm-management` roles,
+role* `platform-admin`, then *Full scope allowed* off. The same for `tenants` with its two `realm-management` roles,
 and the switch alone for `payments`, `markets`, `market-maker` and `tenants-markets`. The mappings come first: without
 them the platform admin would lose the admin pages, and the tenants service the Admin REST API, until they are made.
 Tokens from before live 5 minutes at most. The commands map for `tenants` the admin roles its account holds already:
@@ -458,12 +458,29 @@ done
 $kcadm get clients -r chance "${cfg[@]}" --fields clientId,fullScopeAllowed --format csv --noquotes
 ```
 
+**Fewer rights for `tenants`.** Console: *Clients → tenants → Service accounts roles*, *Unassign* everything of
+`realm-management` but `manage-organizations` and `manage-users`; the same under *Client scopes → tenants-dedicated → Scope*.
+
+```bash
+$kcadm remove-roles -r chance "${cfg[@]}" --uusername service-account-tenants --cclientid realm-management \
+  --rolename view-users --rolename query-users --rolename view-realm
+$kcadm get "clients/$tenants/scope-mappings/clients/$admin" -r chance "${cfg[@]}" --fields id,name --format csv --noquotes \
+  | sed -n 's/^\(.*\),\(view-users\|query-users\|view-realm\)$/{"id": "\1", "name": "\2"}/p' | paste -sd, | sed 's/.*/[&]/' \
+  | $kcadm delete "clients/$tenants/scope-mappings/clients/$admin" -r chance "${cfg[@]}" -f -
+$kcadm get-roles -r chance "${cfg[@]}" --uusername service-account-tenants --cclientid realm-management --fields name --format csv --noquotes
+$kcadm get "clients/$tenants/scope-mappings/clients/$admin" -r chance "${cfg[@]}" --fields name --format csv --noquotes
+```
+
+(`tenants` and `admin` are the ids of the block before.)
+
 ## Known limitations
 
-- `manage-users` lets the `tenants` account give any user any realm role, `platform-admin` included (Keycloak's own
-  admin roles excepted). The tenants service sets no realm role at all, it only moves members between the groups of
-  an organization, and it is the only holder of that secret; fine-grained admin permissions (version 2) could take the
-  realm roles out of its reach.
+- The secret of `tenants` opens every account, the platform admin's included. Its role `manage-users`, without which
+  Keycloak lets it add no member to an organization, also lets it set anybody's password, delete a user, link a Google account
+  to a user, sign everybody out and give any realm role, `platform-admin` included (Keycloak's own admin roles
+  excepted). It cannot change the realm or read clients and their secrets. The tenants service does none of this: it
+  moves members between the groups of an organization, and it is the only holder of the secret; fine-grained admin
+  permissions (version 2) could narrow it.
 - One replica only (local cache). A second one needs the distributed cache and a load-balancer-friendly setup.
 - The Google client is made at deploy, and both of its settings are required: until `GOOGLE_CLIENT_ID` and
   `GOOGLE_CLIENT_SECRET` are in `IDENTITY_ENV`, Keycloak does not start (exit 64).
